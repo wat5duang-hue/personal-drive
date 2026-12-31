@@ -5,8 +5,8 @@
     const STORAGE_KEY_THEME = 'pdrive_theme';
     const STORAGE_KEY_VIEW = 'pdrive_view_mode';
     const INTERNAL_DRAG_MIME = 'application/x-personal-drive-item';
-    const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB (โฟลเดอร์ปกติ)
-    const MAX_VAULT_FILE_BYTES = 15 * 1024 * 1024; // 15 MB (โฟลเดอร์เข้ารหัส)
+    const MAX_UPLOAD_BYTES = 30 * 1024 * 1024; // 30 MB (โฟลเดอร์ปกติ)
+    const MAX_VAULT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB (โฟลเดอร์เข้ารหัส)
     const PBKDF2_ITERATIONS = 150000;
     const VAULT_MAGIC = [0x50, 0x56, 0x45, 0x31]; // "PVE1"
 
@@ -34,6 +34,12 @@
       renameTarget: null,
       previewItem: null,
       previewObjectUrl: '',
+      previewFiles: [],
+      previewIndex: -1,
+      imgZoom: 1,
+      imgRotate: 0,
+      touchStartX: null,
+      thumbCache: {},
       confirmCallback: null,
       uploadQueue: [],
       uploading: false,
@@ -400,7 +406,54 @@
       }
     }
 
+    function inferMimeType(mimeType, fileName) {
+      const mime = String(mimeType || '').trim().toLowerCase();
+      if (mime && mime !== 'application/octet-stream' && mime !== 'binary/octet-stream') {
+        if (mime === 'video/quicktime') return 'video/mp4';
+        return mimeType;
+      }
+      const match = String(fileName || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+      const ext = match ? match[1] : '';
+      const map = {
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        png: 'image/png',
+        gif: 'image/gif',
+        webp: 'image/webp',
+        bmp: 'image/bmp',
+        svg: 'image/svg+xml',
+        avif: 'image/avif',
+        mp4: 'video/mp4',
+        m4v: 'video/mp4',
+        mov: 'video/mp4',
+        webm: 'video/webm',
+        ogv: 'video/ogg',
+        '3gp': 'video/3gpp',
+        mkv: 'video/x-matroska',
+        mp3: 'audio/mpeg',
+        m4a: 'audio/mp4',
+        wav: 'audio/wav',
+        ogg: 'audio/ogg',
+        aac: 'audio/aac',
+        flac: 'audio/flac',
+        pdf: 'application/pdf'
+      };
+      return map[ext] || mimeType || 'application/octet-stream';
+    }
+
     function clearPreviewObjectUrl() {
+      const body = $('previewBody');
+      if (body) {
+        body.querySelectorAll('video, audio').forEach(function (el) {
+          try {
+            el.pause();
+            el.removeAttribute('src');
+            el.load();
+          } catch (err) {}
+        });
+        body.innerHTML = '';
+        body.classList.remove('media-dark');
+      }
       if (state.previewObjectUrl) {
         try {
           URL.revokeObjectURL(state.previewObjectUrl);
@@ -409,6 +462,41 @@
         }
         state.previewObjectUrl = '';
       }
+    }
+
+    function applyPreviewImageTransform() {
+      const img = $('previewBody') ? $('previewBody').querySelector('.preview-image') : null;
+      if (!img) return;
+      img.style.transform = 'scale(' + state.imgZoom + ') rotate(' + state.imgRotate + 'deg)';
+      img.classList.toggle('zoomed', state.imgZoom > 1);
+    }
+
+    function updatePreviewNavUI() {
+      const total = state.previewFiles.length;
+      const idx = state.previewIndex;
+      const hasNav = total > 1 && idx >= 0;
+      const prevBtn = $('previewPrevBtn');
+      const nextBtn = $('previewNextBtn');
+      const counter = $('previewCounter');
+      if (prevBtn) {
+        prevBtn.classList.toggle('hidden', !hasNav);
+        prevBtn.disabled = idx <= 0;
+      }
+      if (nextBtn) {
+        nextBtn.classList.toggle('hidden', !hasNav);
+        nextBtn.disabled = idx >= total - 1;
+      }
+      if (counter) {
+        counter.classList.toggle('hidden', !hasNav);
+        if (hasNav) counter.textContent = (idx + 1) + ' / ' + total;
+      }
+    }
+
+    function stepPreview(delta) {
+      if (state.previewFiles.length <= 1 || state.previewIndex < 0) return;
+      const nextIdx = state.previewIndex + delta;
+      if (nextIdx < 0 || nextIdx >= state.previewFiles.length) return;
+      openPreview(state.previewFiles[nextIdx]);
     }
 
     function base64ToBlob(base64, mimeType) {
@@ -956,7 +1044,7 @@
       if (state.items.length === 0) {
         let title = 'โฟลเดอร์นี้ยังไม่มีไฟล์';
         let desc = state.lockContext && state.lockContext.isInsideLocked
-          ? 'อัปโหลดหรือลากไฟล์มาวางที่นี่ ระบบจะเข้ารหัส AES-256 ให้ก่อนบันทึกลง Google Drive (สูงสุด 15 MB ต่อไฟล์)'
+          ? 'อัปโหลดหรือลากไฟล์มาวางที่นี่ ระบบจะเข้ารหัส AES-256 ให้ก่อนบันทึกลง Google Drive (สูงสุด 25 MB ต่อไฟล์)'
           : 'กดปุ่ม "อัปโหลดไฟล์" หรือลากไฟล์จากคอมพิวเตอร์มาวางที่นี่ได้เลย';
         if (state.mode === 'trash') {
           title = 'ถังขยะว่างเปล่า';
@@ -1122,6 +1210,7 @@
     function renderGridView(container) {
       const grid = document.createElement('div');
       grid.className = 'file-grid';
+      const pendingThumbIds = [];
 
       state.items.forEach(function (item) {
         const icon = getFileIconInfo(item);
@@ -1133,12 +1222,32 @@
         const sizeText = item.isFolder ? 'โฟลเดอร์' : (item.size > 0 ? formatBytes(item.size) : 'เอกสาร');
         const dateText = formatDate(state.mode === 'trash' ? item.deletedAt : item.updatedAt);
         const pillHtml = buildStatusPillHtml(item);
+        const mime = inferMimeType(item.mimeType, item.name).toLowerCase();
+        const isMedia = !item.isFolder && !item.isEncrypted && (mime.indexOf('image/') === 0 || mime.indexOf('video/') === 0);
+        const isVideo = isMedia && mime.indexOf('video/') === 0;
+        const cachedThumb = isMedia ? state.thumbCache[item.id] : '';
+
+        let topHtml;
+        if (isMedia && cachedThumb) {
+          topHtml =
+            '<div class="file-card-thumb-wrap" data-thumb-slot="' + escapeHtml(item.id) + '">' +
+            '<span class="file-card-thumb-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(item.id) + '" ' + (isSelected ? 'checked' : '') + ' /></span>' +
+            '<img class="file-card-thumb-img" src="' + cachedThumb + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
+            (isVideo ? '<span class="file-card-play-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '') +
+            '</div>';
+        } else {
+          if (isMedia && state.thumbCache[item.id] === undefined) {
+            pendingThumbIds.push(item.id);
+          }
+          topHtml =
+            '<div class="file-card-top" data-thumb-slot="' + escapeHtml(item.id) + '" data-is-video="' + (isVideo ? '1' : '0') + '">' +
+            '<span class="file-badge file-card-icon ' + icon.cls + '">' + icon.svg + '</span>' +
+            '<input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(item.id) + '" ' + (isSelected ? 'checked' : '') + ' />' +
+            '</div>';
+        }
 
         card.innerHTML =
-          '<div class="file-card-top">' +
-          '<span class="file-badge file-card-icon ' + icon.cls + '">' + icon.svg + '</span>' +
-          '<input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(item.id) + '" ' + (isSelected ? 'checked' : '') + ' />' +
-          '</div>' +
+          topHtml +
           '<div class="file-card-name" data-open-id="' + escapeHtml(item.id) + '" title="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + '</div>' +
           (pillHtml ? '<div>' + pillHtml + '</div>' : '') +
           '<div class="file-card-meta"><span>' + escapeHtml(sizeText) + '</span><span>' + escapeHtml(dateText.split(' ')[0]) + '</span></div>' +
@@ -1150,6 +1259,46 @@
 
       container.innerHTML = '';
       container.appendChild(grid);
+
+      if (pendingThumbIds.length > 0 && state.mode !== 'trash') {
+        loadThumbnailsForGrid(pendingThumbIds.slice(0, 12));
+      }
+    }
+
+    function loadThumbnailsForGrid(fileIds) {
+      if (!fileIds || fileIds.length === 0) return;
+      fileIds.forEach(function (id) {
+        if (state.thumbCache[id] === undefined) state.thumbCache[id] = null;
+      });
+      callServer('getThumbnailsBatch', state.token, fileIds, getFolderTokensMap())
+        .then(function (res) {
+          const map = (res && res.thumbnails) || {};
+          fileIds.forEach(function (id) {
+            const dataUrl = map[id] || '';
+            state.thumbCache[id] = dataUrl;
+            if (!dataUrl) return;
+            const slot = document.querySelector('[data-thumb-slot="' + id + '"]');
+            if (!slot || !slot.classList.contains('file-card-top')) return;
+            const chk = slot.querySelector('[data-check-id]');
+            const isChecked = chk ? chk.checked : false;
+            const isVideo = slot.getAttribute('data-is-video') === '1';
+            const cardEl = slot.closest('.file-card');
+            const item = state.items.find(function (it) { return it.id === id; });
+            if (!item || !cardEl) return;
+
+            slot.className = 'file-card-thumb-wrap';
+            slot.innerHTML =
+              '<span class="file-card-thumb-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(id) + '" ' + (isChecked ? 'checked' : '') + ' /></span>' +
+              '<img class="file-card-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
+              (isVideo ? '<span class="file-card-play-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
+            const newChk = slot.querySelector('[data-check-id]');
+            if (newChk) {
+              newChk.addEventListener('click', function (e) { e.stopPropagation(); });
+              newChk.addEventListener('change', function () { toggleSelectItem(item, newChk.checked); });
+            }
+          });
+        })
+        .catch(function () {});
     }
 
     function handleOpenItem(item) {
@@ -1392,7 +1541,7 @@
         if (f.size > MAX_VAULT_FILE_BYTES) {
           skipped++;
           done++;
-          updateProgress('ข้ามไฟล์ใหญ่เกิน 15 MB: ' + f.name);
+          updateProgress('ข้ามไฟล์ใหญ่เกิน 25 MB: ' + f.name);
           return next(idx + 1);
         }
 
@@ -1543,7 +1692,7 @@
       const isVaultUpload = Boolean(state.lockContext && state.lockContext.isInsideLocked);
       const lockRootId = isVaultUpload ? state.lockContext.lockRootId : '';
       const limitBytes = isVaultUpload ? MAX_VAULT_FILE_BYTES : MAX_UPLOAD_BYTES;
-      const limitLabel = isVaultUpload ? 'เกิน 15 MB (เข้ารหัส)' : 'เกิน 25 MB';
+      const limitLabel = isVaultUpload ? 'เกิน 25 MB (เข้ารหัส)' : 'เกิน 30 MB';
 
       files.forEach(function (file) {
         const job = {
@@ -1894,9 +2043,16 @@
 
     function openPreview(item) {
       state.previewItem = item;
+      state.previewFiles = state.items.filter(function (it) { return !it.isFolder; });
+      state.previewIndex = state.previewFiles.findIndex(function (it) { return it.id === item.id; });
+      state.imgZoom = 1;
+      state.imgRotate = 0;
       clearPreviewObjectUrl();
+      $('previewImageTools').classList.add('hidden');
+      updatePreviewNavUI();
+
       $('previewTitle').textContent = item.name;
-      $('previewMeta').textContent = (item.size > 0 ? formatBytes(item.size) + ' • ' : '') + (item.mimeType || '');
+      $('previewMeta').textContent = (item.size > 0 ? formatBytes(item.size) + ' • ' : '') + inferMimeType(item.mimeType, item.name);
       $('previewDriveLink').href = item.url || '#';
       $('previewDriveLink').classList.toggle('hidden', Boolean(item.isEncrypted));
       $('previewBody').innerHTML =
@@ -1911,15 +2067,16 @@
           if (data.isEncrypted && data.base64) {
             return decryptServerFileData(data).then(function (plain) {
               if (state.previewItem !== item) return;
-              const blob = new Blob([plain.bytes], { type: plain.mimeType });
+              const realMime = inferMimeType(plain.mimeType, plain.name);
+              const blob = new Blob([plain.bytes], { type: realMime });
               $('previewTitle').textContent = plain.name;
-              $('previewMeta').textContent = formatBytes(plain.size) + ' • ' + plain.mimeType + ' • เข้ารหัส AES-256';
-              renderPreviewFromBlob(blob, plain.name, plain.mimeType, plain.size, plain.bytes);
+              $('previewMeta').textContent = formatBytes(plain.size) + ' • ' + realMime + ' • เข้ารหัส AES-256';
+              renderPreviewFromBlob(blob, plain.name, realMime, plain.size, plain.bytes, data.url);
             });
           }
 
           const body = $('previewBody');
-          const mime = String(data.mimeType || '').toLowerCase();
+          const realMime = inferMimeType(data.mimeType, data.name || item.name);
           $('previewDriveLink').href = data.url || item.url || '#';
 
           if (data.isGoogleDoc) {
@@ -1933,9 +2090,15 @@
           }
 
           if (data.tooLarge) {
+            if (!data.isEncrypted && data.previewUrl) {
+              body.classList.add('media-dark');
+              body.innerHTML =
+                '<iframe class="preview-frame" src="' + escapeHtml(data.previewUrl) + '" allow="autoplay; fullscreen" allowfullscreen title="' + escapeHtml(data.name) + '"></iframe>';
+              return;
+            }
             body.innerHTML =
               '<div class="preview-fallback">' +
-              '<h3>ไฟล์มีขนาดใหญ่เกิน 15 MB</h3>' +
+              '<h3>ไฟล์มีขนาดใหญ่เกิน 25 MB</h3>' +
               '<p style="color: var(--text-muted); margin: 0;">ขนาดไฟล์ ' + escapeHtml(formatBytes(data.size)) + ' กรุณาเปิดดูตัวอย่างหรือดาวน์โหลดผ่าน Google Drive โดยตรง</p>' +
               '<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noopener" class="btn btn-primary">เปิดใน Google Drive</a>' +
               '</div>';
@@ -1952,8 +2115,8 @@
           }
 
           if (data.base64) {
-            const blob = base64ToBlob(data.base64, data.mimeType);
-            renderPreviewFromBlob(blob, data.name, data.mimeType, data.size, null);
+            const blob = base64ToBlob(data.base64, realMime);
+            renderPreviewFromBlob(blob, data.name, realMime, data.size, null, data.url);
             return;
           }
 
@@ -1971,13 +2134,35 @@
         });
     }
 
-    function renderPreviewFromBlob(blob, name, mimeType, size, plainBytes) {
+    function renderPreviewFromBlob(blob, name, mimeType, size, plainBytes, driveUrl) {
       const body = $('previewBody');
-      const mime = String(mimeType || '').toLowerCase();
+      const resolvedMime = inferMimeType(mimeType, name);
+      const mime = String(resolvedMime || '').toLowerCase();
+      $('previewImageTools').classList.add('hidden');
+      body.classList.remove('media-dark');
 
       if (mime.indexOf('image/') === 0) {
         state.previewObjectUrl = URL.createObjectURL(blob);
-        body.innerHTML = '<img class="preview-image" src="' + state.previewObjectUrl + '" alt="' + escapeHtml(name) + '" />';
+        body.classList.add('media-dark');
+        body.innerHTML = '';
+        const img = document.createElement('img');
+        img.className = 'preview-image';
+        img.src = state.previewObjectUrl;
+        img.alt = name;
+        img.addEventListener('click', function () {
+          state.imgZoom = state.imgZoom > 1 ? 1 : 2;
+          applyPreviewImageTransform();
+        });
+        img.addEventListener('error', function () {
+          $('previewImageTools').classList.add('hidden');
+          body.classList.remove('media-dark');
+          body.innerHTML =
+            '<div class="preview-fallback"><h3>เบราว์เซอร์ไม่รองรับรูปแบบรูปภาพนี้</h3>' +
+            '<p style="color: var(--text-muted); margin: 0;">กดปุ่มดาวน์โหลดเพื่อเปิดดูในแอปแกลเลอรีของเครื่อง</p></div>';
+        });
+        body.appendChild(img);
+        $('previewImageTools').classList.remove('hidden');
+        applyPreviewImageTransform();
         return;
       }
 
@@ -1987,7 +2172,7 @@
         return;
       }
 
-      if (plainBytes && isTextMimeOrExtClient(mimeType, name) && size <= 1024 * 1024) {
+      if (plainBytes && isTextMimeOrExtClient(resolvedMime, name) && size <= 1024 * 1024) {
         const pre = document.createElement('pre');
         pre.className = 'preview-text';
         pre.textContent = new TextDecoder().decode(plainBytes);
@@ -1998,13 +2183,32 @@
 
       if (mime.indexOf('audio/') === 0) {
         state.previewObjectUrl = URL.createObjectURL(blob);
-        body.innerHTML = '<audio controls src="' + state.previewObjectUrl + '" style="width: 100%; max-width: 480px;"></audio>';
+        body.innerHTML = '<audio controls playsinline src="' + state.previewObjectUrl + '" style="width: 100%; max-width: 480px;"></audio>';
         return;
       }
 
       if (mime.indexOf('video/') === 0) {
-        state.previewObjectUrl = URL.createObjectURL(blob);
-        body.innerHTML = '<video controls src="' + state.previewObjectUrl + '" style="max-width: 100%; max-height: 100%; border-radius: 8px;"></video>';
+        state.previewObjectUrl = URL.createObjectURL(new Blob([blob], { type: resolvedMime }));
+        body.classList.add('media-dark');
+        body.innerHTML = '';
+        const video = document.createElement('video');
+        video.className = 'preview-video';
+        video.controls = true;
+        video.setAttribute('playsinline', '');
+        video.setAttribute('webkit-playsinline', '');
+        video.preload = 'auto';
+        video.src = state.previewObjectUrl;
+        video.addEventListener('error', function () {
+          body.classList.remove('media-dark');
+          const driveBtn = driveUrl && !(state.previewItem && state.previewItem.isEncrypted)
+            ? '<a href="' + escapeHtml(driveUrl) + '" target="_blank" rel="noopener" class="btn btn-primary btn-sm">เปิดเล่นใน Google Drive</a>'
+            : '';
+          body.innerHTML =
+            '<div class="preview-fallback"><h3>เบราว์เซอร์ไม่รองรับโค้ดเดกวิดีโอนี้</h3>' +
+            '<p style="color: var(--text-muted); margin: 0;">กดปุ่มดาวน์โหลดเพื่อเปิดเล่นด้วยแอปวิดีโอในเครื่อง</p>' +
+            driveBtn + '</div>';
+        });
+        body.appendChild(video);
         return;
       }
 
@@ -2086,8 +2290,47 @@
           document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach(function (m) {
             setModalOpen(m.id, false);
           });
+        } else if (!$('previewModal').classList.contains('hidden')) {
+          if (e.key === 'ArrowLeft') stepPreview(-1);
+          else if (e.key === 'ArrowRight') stepPreview(1);
         }
       });
+
+      // Preview gallery navigation, zoom/rotate & touch swipe
+      $('previewPrevBtn').addEventListener('click', function () { stepPreview(-1); });
+      $('previewNextBtn').addEventListener('click', function () { stepPreview(1); });
+      $('previewZoomInBtn').addEventListener('click', function () {
+        state.imgZoom = Math.min(4, +(state.imgZoom + 0.5).toFixed(1));
+        applyPreviewImageTransform();
+      });
+      $('previewZoomOutBtn').addEventListener('click', function () {
+        state.imgZoom = Math.max(0.5, +(state.imgZoom - 0.5).toFixed(1));
+        applyPreviewImageTransform();
+      });
+      $('previewRotateBtn').addEventListener('click', function () {
+        state.imgRotate = (state.imgRotate + 90) % 360;
+        applyPreviewImageTransform();
+      });
+      $('previewResetViewBtn').addEventListener('click', function () {
+        state.imgZoom = 1;
+        state.imgRotate = 0;
+        applyPreviewImageTransform();
+      });
+      $('previewBody').addEventListener('touchstart', function (e) {
+        if (e.touches && e.touches.length === 1 && state.imgZoom <= 1) {
+          state.touchStartX = e.touches[0].clientX;
+        } else {
+          state.touchStartX = null;
+        }
+      }, { passive: true });
+      $('previewBody').addEventListener('touchend', function (e) {
+        if (state.touchStartX === null || !e.changedTouches || e.changedTouches.length === 0) return;
+        const dx = e.changedTouches[0].clientX - state.touchStartX;
+        state.touchStartX = null;
+        if (Math.abs(dx) > 60) {
+          stepPreview(dx > 0 ? -1 : 1);
+        }
+      }, { passive: true });
 
       // Setup initial password form (first time)
       $('setupPassForm').addEventListener('submit', function (e) {

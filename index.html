@@ -306,7 +306,7 @@
               </span>
               <div>
                 <div id="lockBannerTitle" class="lock-banner-title">โฟลเดอร์เข้ารหัส AES-256</div>
-                <div class="lock-banner-sub">ไฟล์ใหม่ที่อัปโหลดที่นี่จะถูกเข้ารหัสก่อนส่งขึ้น Google Drive (สูงสุด 15 MB ต่อไฟล์)</div>
+                <div class="lock-banner-sub">ไฟล์ใหม่ที่อัปโหลดที่นี่จะถูกเข้ารหัสก่อนส่งขึ้น Google Drive (สูงสุด 25 MB ต่อไฟล์)</div>
               </div>
             </div>
             <div class="lock-banner-actions">
@@ -331,7 +331,7 @@
             <line x1="12" y1="3" x2="12" y2="15"></line>
           </svg>
           <h2>ปล่อยไฟล์ที่นี่เพื่ออัปโหลด</h2>
-          <div>รองรับหลายไฟล์พร้อมกัน (สูงสุด 25 MB ต่อไฟล์)</div>
+          <div>รองรับหลายไฟล์พร้อมกัน (สูงสุด 30 MB ต่อไฟล์ / 25 MB ในโฟลเดอร์เข้ารหัส)</div>
         </div>
       </main>
     </div>
@@ -429,12 +429,23 @@
     <div id="previewModal" class="modal-backdrop hidden">
       <div class="modal-card modal-lg">
         <div class="modal-header">
-          <h3 id="previewTitle" class="modal-title">ตัวอย่างไฟล์</h3>
+          <h3 id="previewTitle" class="modal-title" style="flex: 1;">ตัวอย่างไฟล์</h3>
+          <span id="previewCounter" class="preview-counter hidden"></span>
           <button type="button" class="icon-btn" data-close-modal="previewModal">✕</button>
         </div>
-        <div id="previewBody" class="modal-body preview-body"></div>
+        <div class="preview-stage">
+          <button id="previewPrevBtn" type="button" class="preview-nav-btn preview-nav-prev hidden" title="ไฟล์ก่อนหน้า" aria-label="ไฟล์ก่อนหน้า">‹</button>
+          <div id="previewBody" class="modal-body preview-body"></div>
+          <button id="previewNextBtn" type="button" class="preview-nav-btn preview-nav-next hidden" title="ไฟล์ถัดไป" aria-label="ไฟล์ถัดไป">›</button>
+        </div>
         <div class="modal-footer">
           <span id="previewMeta" class="form-hint" style="margin-right: auto;"></span>
+          <div id="previewImageTools" class="preview-media-tools hidden">
+            <button id="previewZoomOutBtn" type="button" class="btn btn-sm" title="ซูมออก">−</button>
+            <button id="previewZoomInBtn" type="button" class="btn btn-sm" title="ซูมเข้า">+</button>
+            <button id="previewRotateBtn" type="button" class="btn btn-sm" title="หมุน 90 องศา">↻</button>
+            <button id="previewResetViewBtn" type="button" class="btn btn-sm" title="ขนาดเดิม">1:1</button>
+          </div>
           <a id="previewDriveLink" href="#" target="_blank" rel="noopener" class="btn btn-sm">เปิดใน Google Drive</a>
           <button id="previewDownloadBtn" type="button" class="btn btn-sm btn-primary">ดาวน์โหลด</button>
           <button type="button" class="btn btn-sm" data-close-modal="previewModal">ปิด</button>
@@ -515,7 +526,7 @@
             <div class="switch-row" style="margin-bottom: 6px;">
               <div>
                 <div style="font-weight: 600;">เข้ารหัสไฟล์เดิมในโฟลเดอร์นี้ทันที</div>
-                <div class="form-hint">รองรับไฟล์ขนาดไม่เกิน 15 MB (ไฟล์เดิมจะถูกย้ายลงถังขยะ Google Drive)</div>
+                <div class="form-hint">รองรับไฟล์ขนาดไม่เกิน 25 MB (ไฟล์เดิมจะถูกย้ายลงถังขยะ Google Drive)</div>
               </div>
               <input type="checkbox" id="setupEncryptExistingCheck" checked />
             </div>
@@ -599,7 +610,7 @@
           <div class="settings-section">
             <h4 class="settings-heading">2. เข้ารหัสไฟล์เดิมที่ยังไม่เข้ารหัส</h4>
             <div class="form-hint" style="margin-bottom: 10px;">
-              สแกนหาไฟล์ปกติที่ยังไม่ได้เข้ารหัสภายในโฟลเดอร์นี้และโฟลเดอร์ย่อย (สูงสุด 15 MB ต่อไฟล์) เพื่อเข้ารหัสเป็น AES-256 ทั้งหมด
+              สแกนหาไฟล์ปกติที่ยังไม่ได้เข้ารหัสภายในโฟลเดอร์นี้และโฟลเดอร์ย่อย (สูงสุด 25 MB ต่อไฟล์) เพื่อเข้ารหัสเป็น AES-256 ทั้งหมด
             </div>
             <button id="manageEncryptAllBtn" type="button" class="btn btn-sm">สแกนและเข้ารหัสไฟล์เดิมทั้งหมด</button>
           </div>
