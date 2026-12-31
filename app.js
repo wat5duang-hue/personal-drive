@@ -1,0 +1,2801 @@
+(function () {
+    'use strict';
+
+    const STORAGE_KEY_TOKEN = 'pdrive_session_token';
+    const STORAGE_KEY_THEME = 'pdrive_theme';
+    const STORAGE_KEY_VIEW = 'pdrive_view_mode';
+    const INTERNAL_DRAG_MIME = 'application/x-personal-drive-item';
+    const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB (โฟลเดอร์ปกติ)
+    const MAX_VAULT_FILE_BYTES = 15 * 1024 * 1024; // 15 MB (โฟลเดอร์เข้ารหัส)
+    const PBKDF2_ITERATIONS = 150000;
+    const VAULT_MAGIC = [0x50, 0x56, 0x45, 0x31]; // "PVE1"
+
+    const state = {
+      // เก็บ token ใน RAM เท่านั้น เพื่อให้ถามรหัสผ่านใหม่ทุกครั้งที่เปิดหรือรีเฟรชหน้าเว็บ
+      token: '',
+      passwordEnabled: true,
+      userEmail: '',
+      rootFolderId: '',
+      rootFolderName: 'ที่เก็บไฟล์ส่วนตัว',
+      currentFolderId: '',
+      breadcrumbs: [],
+      mode: 'files', // 'files' | 'search' | 'trash'
+      viewMode: localStorage.getItem(STORAGE_KEY_VIEW) || 'list',
+      items: [],
+      selectedMap: {},
+      folderTree: null,
+      searchQuery: '',
+      typeFilter: 'all',
+      searchTimer: null,
+      dragDepth: 0,
+      internalDragItems: null,
+      moveItemsTarget: [],
+      moveSelectedDestId: '',
+      renameTarget: null,
+      previewItem: null,
+      previewObjectUrl: '',
+      confirmCallback: null,
+      uploadQueue: [],
+      uploading: false,
+      // สถานะการล็อกรายโฟลเดอร์ (เก็บคีย์และ token ใน RAM เท่านั้น ไม่บันทึกลง storage)
+      unlockedFolders: {}, // lockRootId -> { folderToken, dekKey, dekRaw, lockRootName }
+      lockContext: { isInsideLocked: false, lockRootId: '', lockRootName: '' },
+      setupLockTarget: null,
+      unlockTarget: null, // { folderId, folderName, afterUnlockCallback }
+      manageLockRootId: '',
+      manageLockRootName: '',
+      vaultBusy: false
+    };
+
+    // ================= Web Crypto Module (AES-256-GCM + PBKDF2) =================
+
+    const VaultCrypto = {
+      ensureSupported: function () {
+        if (!window.crypto || !window.crypto.subtle) {
+          throw new Error('เบราว์เซอร์นี้ไม่รองรับการเข้ารหัส Web Crypto API (กรุณาใช้งานผ่าน HTTPS หรือเบราว์เซอร์รุ่นใหม่)');
+        }
+      },
+
+      uint8ToBase64: function (bytes) {
+        const chunkSize = 32768;
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+          let s = '';
+          for (let j = 0; j < slice.length; j++) {
+            s += String.fromCharCode(slice[j]);
+          }
+          parts.push(s);
+        }
+        return btoa(parts.join(''));
+      },
+
+      base64ToUint8: function (b64) {
+        const binary = atob(b64);
+        const len = binary.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+      },
+
+      randomSaltB64: function () {
+        const salt = new Uint8Array(16);
+        crypto.getRandomValues(salt);
+        return VaultCrypto.uint8ToBase64(salt);
+      },
+
+      deriveKek: function (password, kdfSaltB64) {
+        VaultCrypto.ensureSupported();
+        const enc = new TextEncoder();
+        const saltBytes = VaultCrypto.base64ToUint8(kdfSaltB64);
+        return crypto.subtle
+          .importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey'])
+          .then(function (baseKey) {
+            return crypto.subtle.deriveKey(
+              {
+                name: 'PBKDF2',
+                salt: saltBytes,
+                iterations: PBKDF2_ITERATIONS,
+                hash: 'SHA-256'
+              },
+              baseKey,
+              { name: 'AES-GCM', length: 256 },
+              false,
+              ['encrypt', 'decrypt']
+            );
+          });
+      },
+
+      generateDekRaw: function () {
+        VaultCrypto.ensureSupported();
+        const raw = new Uint8Array(32);
+        crypto.getRandomValues(raw);
+        return raw;
+      },
+
+      importDek: function (rawBytes) {
+        return crypto.subtle.importKey(
+          'raw',
+          rawBytes,
+          { name: 'AES-GCM', length: 256 },
+          false,
+          ['encrypt', 'decrypt']
+        );
+      },
+
+      wrapDek: function (dekRaw, kek) {
+        const iv = new Uint8Array(12);
+        crypto.getRandomValues(iv);
+        return crypto.subtle
+          .encrypt({ name: 'AES-GCM', iv: iv }, kek, dekRaw)
+          .then(function (ctBuf) {
+            return {
+              dekIv: VaultCrypto.uint8ToBase64(iv),
+              wrappedDek: VaultCrypto.uint8ToBase64(new Uint8Array(ctBuf))
+            };
+          });
+      },
+
+      unwrapDek: function (wrappedDekB64, dekIvB64, kek) {
+        const iv = VaultCrypto.base64ToUint8(dekIvB64);
+        const ct = VaultCrypto.base64ToUint8(wrappedDekB64);
+        return crypto.subtle
+          .decrypt({ name: 'AES-GCM', iv: iv }, kek, ct)
+          .then(function (rawBuf) {
+            const dekRaw = new Uint8Array(rawBuf);
+            return VaultCrypto.importDek(dekRaw).then(function (dekKey) {
+              return { dekRaw: dekRaw, dekKey: dekKey };
+            });
+          });
+      },
+
+      encryptFileBytes: function (arrayBuffer, dekKey) {
+        const iv = new Uint8Array(12);
+        crypto.getRandomValues(iv);
+        return crypto.subtle
+          .encrypt({ name: 'AES-GCM', iv: iv }, dekKey, arrayBuffer)
+          .then(function (ctBuf) {
+            const ct = new Uint8Array(ctBuf);
+            const out = new Uint8Array(VAULT_MAGIC.length + iv.length + ct.length);
+            out.set(VAULT_MAGIC, 0);
+            out.set(iv, VAULT_MAGIC.length);
+            out.set(ct, VAULT_MAGIC.length + iv.length);
+            return out;
+          });
+      },
+
+      decryptFileBytes: function (bytes, dekKey) {
+        if (!bytes || bytes.length < 16) {
+          return Promise.reject(new Error('ไฟล์เข้ารหัสไม่สมบูรณ์'));
+        }
+        for (let i = 0; i < VAULT_MAGIC.length; i++) {
+          if (bytes[i] !== VAULT_MAGIC[i]) {
+            return Promise.reject(new Error('รูปแบบไฟล์เข้ารหัสไม่ถูกต้อง'));
+          }
+        }
+        const iv = bytes.subarray(VAULT_MAGIC.length, VAULT_MAGIC.length + 12);
+        const ct = bytes.subarray(VAULT_MAGIC.length + 12);
+        return crypto.subtle
+          .decrypt({ name: 'AES-GCM', iv: iv }, dekKey, ct)
+          .then(function (plainBuf) {
+            return new Uint8Array(plainBuf);
+          });
+      },
+
+      encryptMeta: function (metaObj, dekKey) {
+        const iv = new Uint8Array(12);
+        crypto.getRandomValues(iv);
+        const encoded = new TextEncoder().encode(JSON.stringify(metaObj));
+        return crypto.subtle
+          .encrypt({ name: 'AES-GCM', iv: iv }, dekKey, encoded)
+          .then(function (ctBuf) {
+            return JSON.stringify({
+              v: 1,
+              iv: VaultCrypto.uint8ToBase64(iv),
+              ct: VaultCrypto.uint8ToBase64(new Uint8Array(ctBuf))
+            });
+          });
+      },
+
+      decryptMeta: function (encMetaStr, dekKey) {
+        if (!encMetaStr || !dekKey) return Promise.resolve(null);
+        let parsed;
+        try {
+          parsed = JSON.parse(encMetaStr);
+        } catch (err) {
+          return Promise.resolve(null);
+        }
+        if (!parsed || parsed.v !== 1 || !parsed.iv || !parsed.ct) {
+          return Promise.resolve(null);
+        }
+        const iv = VaultCrypto.base64ToUint8(parsed.iv);
+        const ct = VaultCrypto.base64ToUint8(parsed.ct);
+        return crypto.subtle
+          .decrypt({ name: 'AES-GCM', iv: iv }, dekKey, ct)
+          .then(function (plainBuf) {
+            const text = new TextDecoder().decode(plainBuf);
+            return JSON.parse(text);
+          })
+          .catch(function () {
+            return null;
+          });
+      },
+
+      randomVaultFileName: function () {
+        const rand = new Uint8Array(6);
+        crypto.getRandomValues(rand);
+        let hex = '';
+        for (let i = 0; i < rand.length; i++) {
+          hex += rand[i].toString(16).padStart(2, '0');
+        }
+        return 'vault_' + Date.now() + '_' + hex + '.pvault';
+      }
+    };
+
+    function getFolderTokensMap() {
+      const map = {};
+      Object.keys(state.unlockedFolders).forEach(function (lockRootId) {
+        const info = state.unlockedFolders[lockRootId];
+        if (info && info.folderToken) {
+          map[lockRootId] = info.folderToken;
+        }
+      });
+      return map;
+    }
+
+    function getUnlockedKeyFor(lockRootId) {
+      if (!lockRootId) return null;
+      const entry = state.unlockedFolders[lockRootId];
+      return entry && entry.dekKey ? entry.dekKey : null;
+    }
+
+    function hydrateEncryptedItems(items, defaultLockRootId) {
+      const tasks = items.map(function (item) {
+        if (!item || item.isFolder || !item.isEncrypted || !item.encMeta) {
+          return Promise.resolve(item);
+        }
+        const lockId = item.lockRootId || defaultLockRootId || '';
+        const dekKey = getUnlockedKeyFor(lockId);
+        if (!dekKey) {
+          item.name = 'ไฟล์เข้ารหัส';
+          item.mimeType = 'application/octet-stream';
+          return Promise.resolve(item);
+        }
+        return VaultCrypto.decryptMeta(item.encMeta, dekKey).then(function (meta) {
+          if (meta && meta.name) {
+            item.rawVaultName = item.name;
+            item.name = meta.name;
+            item.mimeType = meta.mimeType || 'application/octet-stream';
+            item.size = typeof meta.size === 'number' ? meta.size : item.size;
+            item.metaDecrypted = true;
+          }
+          return item;
+        });
+      });
+      return Promise.all(tasks);
+    }
+
+    function matchesClientTypeFilter(mimeType, name, isFolder, typeFilter) {
+      if (!typeFilter || typeFilter === 'all') return true;
+      if (typeFilter === 'folder') return isFolder;
+      if (isFolder) return false;
+      const mime = String(mimeType || '').toLowerCase();
+      const extMatch = String(name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+      const ext = extMatch ? extMatch[1] : '';
+      if (typeFilter === 'image') return mime.indexOf('image/') === 0;
+      if (typeFilter === 'pdf') return mime === 'application/pdf' || ext === 'pdf';
+      if (typeFilter === 'doc') {
+        return (
+          mime.indexOf('application/vnd.google-apps.') === 0 ||
+          mime.indexOf('text/') === 0 ||
+          mime.indexOf('word') !== -1 ||
+          mime.indexOf('excel') !== -1 ||
+          mime.indexOf('spreadsheet') !== -1 ||
+          mime.indexOf('presentation') !== -1 ||
+          ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'md', 'rtf', 'odt', 'ods'].indexOf(ext) !== -1
+        );
+      }
+      if (typeFilter === 'video') return mime.indexOf('video/') === 0;
+      if (typeFilter === 'audio') return mime.indexOf('audio/') === 0;
+      if (typeFilter === 'other') {
+        return (
+          !matchesClientTypeFilter(mime, name, false, 'image') &&
+          !matchesClientTypeFilter(mime, name, false, 'pdf') &&
+          !matchesClientTypeFilter(mime, name, false, 'doc') &&
+          !matchesClientTypeFilter(mime, name, false, 'video') &&
+          !matchesClientTypeFilter(mime, name, false, 'audio')
+        );
+      }
+      return true;
+    }
+
+    // ================= Helpers =================
+
+    function $(id) {
+      return document.getElementById(id);
+    }
+
+    function escapeHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function formatBytes(bytes) {
+      const num = Number(bytes) || 0;
+      if (num <= 0) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      const idx = Math.min(units.length - 1, Math.floor(Math.log(num) / Math.log(1024)));
+      const val = num / Math.pow(1024, idx);
+      return (val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(val >= 10 ? 1 : 2)) + ' ' + units[idx];
+    }
+
+    function formatDate(isoStr) {
+      if (!isoStr) return '-';
+      const d = new Date(isoStr);
+      if (isNaN(d.getTime())) return '-';
+      return d.toLocaleDateString('th-TH', {
+        year: '2-digit',
+        month: 'short',
+        day: 'numeric'
+      }) + ' ' + d.toLocaleTimeString('th-TH', {
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    }
+
+    function isTextMimeOrExtClient(mimeType, fileName) {
+      const mime = String(mimeType || '').toLowerCase();
+      if (
+        mime.indexOf('text/') === 0 ||
+        mime === 'application/json' ||
+        mime === 'application/xml' ||
+        mime === 'application/javascript' ||
+        mime === 'application/x-javascript' ||
+        mime === 'application/sql' ||
+        mime === 'application/csv'
+      ) {
+        return true;
+      }
+      const match = String(fileName || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+      if (!match) return false;
+      return (
+        ['txt', 'md', 'csv', 'tsv', 'json', 'xml', 'html', 'htm', 'css', 'js', 'ts', 'py', 'gs', 'sql', 'yaml', 'yml', 'ini', 'log'].indexOf(match[1]) !== -1
+      );
+    }
+
+    function showToast(message, type) {
+      const container = $('toastContainer');
+      const el = document.createElement('div');
+      el.className = 'toast' + (type ? ' ' + type : '');
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(function () {
+        el.style.opacity = '0';
+        el.style.transition = 'opacity 0.25s ease';
+        setTimeout(function () {
+          if (el.parentNode) el.parentNode.removeChild(el);
+        }, 260);
+      }, 3600);
+    }
+
+    function setModalOpen(modalId, isOpen) {
+      const el = $(modalId);
+      if (!el) return;
+      if (isOpen) {
+        el.classList.remove('hidden');
+      } else {
+        if (state.vaultBusy && (modalId === 'folderLockSetupModal' || modalId === 'folderLockManageModal')) {
+          return;
+        }
+        el.classList.add('hidden');
+        if (modalId === 'previewModal') {
+          clearPreviewObjectUrl();
+        }
+      }
+    }
+
+    function clearPreviewObjectUrl() {
+      if (state.previewObjectUrl) {
+        try {
+          URL.revokeObjectURL(state.previewObjectUrl);
+        } catch (err) {
+          // ignore
+        }
+        state.previewObjectUrl = '';
+      }
+    }
+
+    function base64ToBlob(base64, mimeType) {
+      const bytes = VaultCrypto.base64ToUint8(base64);
+      return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
+    }
+
+    function triggerDownloadBlob(blob, fileName) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName || 'download';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () {
+        URL.revokeObjectURL(url);
+      }, 1500);
+    }
+
+    function getFileIconInfo(item) {
+      if (item.isFolder) {
+        if (item.isLocked) {
+          const isUnlocked = Boolean(state.unlockedFolders[item.id]);
+          if (isUnlocked) {
+            return {
+              cls: 'badge-folder-unlocked',
+              svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>'
+            };
+          }
+          return {
+            cls: 'badge-folder-locked',
+            svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
+          };
+        }
+        return {
+          cls: 'badge-folder',
+          svg: '<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>'
+        };
+      }
+      const mime = String(item.mimeType || '').toLowerCase();
+      const name = String(item.name || '').toLowerCase();
+      const extMatch = name.match(/\.([a-z0-9]+)$/);
+      const ext = extMatch ? extMatch[1] : '';
+
+      if (mime.indexOf('image/') === 0) {
+        return {
+          cls: 'badge-image',
+          svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>'
+        };
+      }
+      if (mime === 'application/pdf' || ext === 'pdf') {
+        return {
+          cls: 'badge-pdf',
+          svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="15" x2="15" y2="15"/></svg>'
+        };
+      }
+      if (mime.indexOf('spreadsheet') !== -1 || mime.indexOf('excel') !== -1 || ['xls', 'xlsx', 'csv', 'ods'].indexOf(ext) !== -1) {
+        return {
+          cls: 'badge-sheet',
+          svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg>'
+        };
+      }
+      if (mime.indexOf('presentation') !== -1 || mime.indexOf('powerpoint') !== -1 || ['ppt', 'pptx', 'odp'].indexOf(ext) !== -1) {
+        return {
+          cls: 'badge-slide',
+          svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>'
+        };
+      }
+      if (mime.indexOf('video/') === 0) {
+        return {
+          cls: 'badge-video',
+          svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>'
+        };
+      }
+      if (mime.indexOf('audio/') === 0) {
+        return {
+          cls: 'badge-audio',
+          svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>'
+        };
+      }
+      if (mime.indexOf('word') !== -1 || mime.indexOf('document') !== -1 || mime.indexOf('text/') === 0 || ['doc', 'docx', 'txt', 'md', 'rtf', 'json', 'xml', 'js', 'py', 'html', 'css', 'sql'].indexOf(ext) !== -1) {
+        return {
+          cls: 'badge-doc',
+          svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>'
+        };
+      }
+      return {
+        cls: 'badge-other',
+        svg: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>'
+      };
+    }
+
+    function buildStatusPillHtml(item) {
+      if (item.isFolder && item.isLocked) {
+        if (state.unlockedFolders[item.id]) {
+          return '<span class="lock-pill lock-pill-unlocked">ปลดล็อกแล้ว</span>';
+        }
+        return '<span class="lock-pill lock-pill-locked">ล็อกเข้ารหัส</span>';
+      }
+      if (!item.isFolder && item.isEncrypted) {
+        return '<span class="lock-pill lock-pill-enc">AES-256</span>';
+      }
+      if (!item.isFolder && state.mode === 'files' && state.lockContext && state.lockContext.isInsideLocked && !item.isEncrypted) {
+        return '<span class="lock-pill lock-pill-plain">ยังไม่เข้ารหัส</span>';
+      }
+      return '';
+    }
+
+    // ================= Server Call Wrapper =================
+
+    const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbze1ysMVZ8pQqO5--LKh2W7RWrtuy7MBwHXAX315Ir3o0bdPBxGCvy-zCY5RSzJ-f1zvA/exec';
+
+    function callServer(fnName) {
+      const args = Array.prototype.slice.call(arguments, 1);
+      return fetch(GAS_API_URL, {
+        method: 'POST',
+        credentials: 'omit',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: fnName, args: args })
+      })
+        .then(function (res) {
+          return res.text();
+        })
+        .then(function (text) {
+          let parsed;
+          try {
+            parsed = JSON.parse(text);
+          } catch (err) {
+            throw new Error('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ Google Apps Script ได้ (ตรวจสอบว่าได้อนุญาตสิทธิ์เข้าถึง Drive ในบัญชีเจ้าของแล้ว)');
+          }
+          if (!parsed || !parsed.ok) {
+            const msg = parsed && parsed.error ? String(parsed.error) : 'เกิดข้อผิดพลาดในการเชื่อมต่อ';
+            const clean = msg.replace(/^Error:\s*/, '');
+            if (clean.indexOf('UNAUTHORIZED') !== -1) {
+              handleUnauthorized();
+            }
+            throw new Error(clean);
+          }
+          return parsed.data;
+        });
+    }
+
+    function parseFolderLockedError(msg) {
+      const m = String(msg || '').match(/FOLDER_LOCKED:([^:]+):([\s\S]*)/);
+      if (!m) return null;
+      return { lockRootId: m[1], lockRootName: m[2] || 'โฟลเดอร์ส่วนตัว' };
+    }
+
+    function handleUnauthorized() {
+      state.token = '';
+      sessionStorage.removeItem(STORAGE_KEY_TOKEN);
+      state.unlockedFolders = {};
+      state.passwordEnabled = true;
+      showLockScreen();
+    }
+
+    // ================= Theme & View Mode =================
+
+    function applyTheme(theme) {
+      const next = theme === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem(STORAGE_KEY_THEME, next);
+      $('themeIconSun').classList.toggle('hidden', next !== 'dark');
+      $('themeIconMoon').classList.toggle('hidden', next === 'dark');
+    }
+
+    function applyViewMode(mode) {
+      state.viewMode = mode === 'grid' ? 'grid' : 'list';
+      localStorage.setItem(STORAGE_KEY_VIEW, state.viewMode);
+      $('viewListBtn').classList.toggle('active', state.viewMode === 'list');
+      $('viewGridBtn').classList.toggle('active', state.viewMode === 'grid');
+      renderItems();
+    }
+
+    // ================= Auth Screens =================
+
+    function showSetupPassScreen() {
+      $('bootScreen').classList.add('hidden');
+      $('appShell').classList.add('hidden');
+      $('lockScreen').classList.add('hidden');
+      $('setupPassScreen').classList.remove('hidden');
+      $('setupPassError').classList.add('hidden');
+      $('setupPassInput').value = '';
+      $('setupPassConfirmInput').value = '';
+      setTimeout(function () {
+        $('setupPassInput').focus();
+      }, 50);
+    }
+
+    function showLockScreen() {
+      $('bootScreen').classList.add('hidden');
+      $('appShell').classList.add('hidden');
+      $('setupPassScreen').classList.add('hidden');
+      $('lockScreen').classList.remove('hidden');
+      $('lockError').classList.add('hidden');
+      $('lockPasswordInput').value = '';
+      setTimeout(function () {
+        $('lockPasswordInput').focus();
+      }, 50);
+    }
+
+    function showAppShell() {
+      $('bootScreen').classList.add('hidden');
+      $('setupPassScreen').classList.add('hidden');
+      $('lockScreen').classList.add('hidden');
+      $('appShell').classList.remove('hidden');
+      $('lockBtn').classList.remove('hidden');
+    }
+
+    // ================= Storage Info =================
+
+    function updateStorageUI(storage) {
+      const textEl = $('storageText');
+      const pctEl = $('storagePercent');
+      const fillEl = $('storageBarFill');
+
+      if (!storage || !storage.available || !storage.limit) {
+        pctEl.textContent = '-';
+        fillEl.style.width = '0%';
+        textEl.textContent = storage && storage.used
+          ? 'ใช้งานไป ' + formatBytes(storage.used)
+          : 'ไม่สามารถอ่านขนาดพื้นที่ได้';
+        return;
+      }
+
+      const pct = Math.min(100, Math.round((storage.used / storage.limit) * 100));
+      pctEl.textContent = pct + '%';
+      fillEl.style.width = pct + '%';
+      textEl.textContent = formatBytes(storage.used) + ' จาก ' + formatBytes(storage.limit);
+    }
+
+    function refreshStorage() {
+      return callServer('getStorageInfo', state.token)
+        .then(updateStorageUI)
+        .catch(function () {});
+    }
+
+    // ================= Selection & Bulk Bar =================
+
+    function clearSelection() {
+      state.selectedMap = {};
+      updateBulkBar();
+    }
+
+    function getSelectedItemsArray() {
+      return Object.keys(state.selectedMap).map(function (k) {
+        return state.selectedMap[k];
+      });
+    }
+
+    function updateBulkBar() {
+      const selected = getSelectedItemsArray();
+      const bar = $('bulkBar');
+      if (selected.length === 0) {
+        bar.classList.add('hidden');
+        return;
+      }
+      bar.classList.remove('hidden');
+      $('bulkCountText').textContent = 'เลือกแล้ว ' + selected.length + ' รายการ';
+
+      const isTrash = state.mode === 'trash';
+      $('bulkMoveBtn').classList.toggle('hidden', isTrash);
+      $('bulkTrashBtn').classList.toggle('hidden', isTrash);
+      $('bulkRestoreBtn').classList.toggle('hidden', !isTrash);
+    }
+
+    function toggleSelectItem(item, checked) {
+      if (checked) {
+        state.selectedMap[item.id] = {
+          id: item.id,
+          isFolder: Boolean(item.isFolder),
+          name: item.name
+        };
+      } else {
+        delete state.selectedMap[item.id];
+      }
+      updateBulkBar();
+      const row = document.querySelector('[data-item-card="' + item.id + '"]');
+      if (row) row.classList.toggle('selected', checked);
+      updateSelectAllCheckbox();
+    }
+
+    function updateSelectAllCheckbox() {
+      const allCheck = $('selectAllCheckbox');
+      if (!allCheck) return;
+      if (state.items.length === 0) {
+        allCheck.checked = false;
+        allCheck.indeterminate = false;
+        return;
+      }
+      const selectedCount = state.items.filter(function (it) {
+        return Boolean(state.selectedMap[it.id]);
+      }).length;
+      allCheck.checked = selectedCount === state.items.length;
+      allCheck.indeterminate = selectedCount > 0 && selectedCount < state.items.length;
+    }
+
+    // ================= Loading Views =================
+
+    function renderLoading() {
+      $('fileContainer').innerHTML =
+        '<div class="empty-state" style="border-style: solid;">' +
+        '<div class="spinner"></div>' +
+        '<div style="font-weight: 500; margin-top: 6px;">กำลังโหลดข้อมูล...</div>' +
+        '</div>';
+    }
+
+    function setSidebarNavActive() {
+      $('navMyFiles').classList.toggle('active', state.mode === 'files' || state.mode === 'search');
+      $('navTrash').classList.toggle('active', state.mode === 'trash');
+      $('newFolderBtn').classList.toggle('hidden', state.mode === 'trash');
+      $('uploadBtn').disabled = state.mode === 'trash';
+    }
+
+    function updateLockContextBanner() {
+      const banner = $('lockContextBanner');
+      if (state.mode === 'files' && state.lockContext && state.lockContext.isInsideLocked) {
+        banner.classList.remove('hidden');
+        $('lockBannerTitle').textContent = 'โฟลเดอร์เข้ารหัส: ' + state.lockContext.lockRootName;
+      } else {
+        banner.classList.add('hidden');
+      }
+    }
+
+    function loadFolder(folderId) {
+      state.mode = 'files';
+      state.searchQuery = '';
+      $('searchInput').value = '';
+      $('searchClearBtn').classList.add('hidden');
+      $('statusBanner').classList.add('hidden');
+      clearSelection();
+      setSidebarNavActive();
+      renderLoading();
+      closeMobileSidebar();
+
+      return callServer('listFolderContents', state.token, folderId || '', getFolderTokensMap())
+        .then(function (res) {
+          state.rootFolderId = res.rootFolderId;
+          state.rootFolderName = res.rootFolderName;
+          state.currentFolderId = res.folder.id;
+          state.breadcrumbs = res.breadcrumbs || [{ id: res.rootFolderId, name: res.rootFolderName }];
+          state.lockContext = res.lockContext || { isInsideLocked: false, lockRootId: '', lockRootName: '' };
+          $('sidebarRootName').textContent = state.rootFolderName;
+          updateLockContextBanner();
+          renderBreadcrumbs();
+          const combined = (res.folders || []).concat(res.files || []);
+          return hydrateEncryptedItems(combined, state.lockContext.lockRootId).then(function (hydrated) {
+            state.items = hydrated;
+            renderItems();
+            renderQuickTree();
+          });
+        })
+        .catch(function (err) {
+          const lockErr = parseFolderLockedError(err.message);
+          if (lockErr) {
+            delete state.unlockedFolders[lockErr.lockRootId];
+            updateLockContextBanner();
+            openUnlockFolderModal(folderId || lockErr.lockRootId, lockErr.lockRootName, function () {
+              loadFolder(folderId || lockErr.lockRootId);
+            });
+            if (state.rootFolderId && folderId !== state.rootFolderId) {
+              // แสดงข้อความสั้น ๆ เผื่อผู้ใช้กดยกเลิก
+              $('fileContainer').innerHTML =
+                '<div class="empty-state"><h3>โฟลเดอร์นี้ถูกล็อกเข้ารหัส</h3><p>กรุณากรอกรหัสผ่านเพื่อเข้าถึงไฟล์ภายในโฟลเดอร์ ' +
+                escapeHtml(lockErr.lockRootName) + '</p></div>';
+            }
+            return;
+          }
+          if (err.message !== 'UNAUTHORIZED') {
+            showToast(err.message, 'error');
+            $('fileContainer').innerHTML =
+              '<div class="empty-state"><h3>โหลดข้อมูลไม่สำเร็จ</h3><p>' +
+              escapeHtml(err.message) +
+              '</p></div>';
+          }
+        });
+    }
+
+    function loadTrash() {
+      state.mode = 'trash';
+      clearSelection();
+      setSidebarNavActive();
+      updateLockContextBanner();
+      $('statusBanner').classList.add('hidden');
+      renderLoading();
+      closeMobileSidebar();
+
+      $('breadcrumbs').innerHTML = '<span class="crumb-btn current">ถังขยะ (รายการที่ลบจากเว็บแอป)</span>';
+
+      return callServer('listTrash', state.token, getFolderTokensMap())
+        .then(function (res) {
+          return hydrateEncryptedItems(res.items || [], '');
+        })
+        .then(function (hydrated) {
+          state.items = hydrated;
+          renderItems();
+        })
+        .catch(function (err) {
+          if (err.message !== 'UNAUTHORIZED') {
+            showToast(err.message, 'error');
+          }
+        });
+    }
+
+    function runSearch() {
+      const q = $('searchInput').value.trim();
+      const filter = $('typeFilterSelect').value || 'all';
+      state.searchQuery = q;
+      state.typeFilter = filter;
+      $('searchClearBtn').classList.toggle('hidden', q.length === 0);
+
+      if (!q && filter === 'all') {
+        loadFolder(state.currentFolderId || state.rootFolderId);
+        return;
+      }
+
+      state.mode = 'search';
+      clearSelection();
+      setSidebarNavActive();
+      updateLockContextBanner();
+      renderLoading();
+      $('breadcrumbs').innerHTML = '<span class="crumb-btn current">ผลการค้นหา</span>';
+
+      return callServer('searchItems', state.token, q, filter, getFolderTokensMap())
+        .then(function (res) {
+          return hydrateEncryptedItems(res.items || [], '').then(function (hydrated) {
+            const qLower = q.toLowerCase();
+            // กรองไฟล์เข้ารหัสหลังถอดรหัส metadata แล้วฝั่งหน้าเว็บ
+            const filtered = hydrated.filter(function (item) {
+              if (!item.isEncrypted) return true;
+              const matchName = !qLower || String(item.name || '').toLowerCase().indexOf(qLower) !== -1;
+              const matchType = matchesClientTypeFilter(item.mimeType, item.name, false, filter);
+              return matchName && matchType;
+            });
+            state.items = filtered;
+            $('statusBanner').classList.remove('hidden');
+            const msgParts = [];
+            if (q) msgParts.push('คำค้นหา "' + q + '"');
+            if (filter !== 'all') {
+              const label = $('typeFilterSelect').options[$('typeFilterSelect').selectedIndex].text;
+              msgParts.push('ประเภท: ' + label);
+            }
+            $('statusBannerText').textContent =
+              'พบ ' + state.items.length + ' รายการ' +
+              (msgParts.length ? ' (' + msgParts.join(', ') + ')' : '') +
+              (res.truncated ? ' — แสดงผลสูงสุด 500 รายการแรก' : '');
+            renderItems();
+          });
+        })
+        .catch(function (err) {
+          if (err.message !== 'UNAUTHORIZED') {
+            showToast(err.message, 'error');
+          }
+        });
+    }
+
+    function loadFolderTree() {
+      return callServer('getFolderTree', state.token, getFolderTokensMap())
+        .then(function (res) {
+          state.folderTree = res.tree || null;
+          renderQuickTree();
+        })
+        .catch(function () {});
+    }
+
+    // ================= Rendering =================
+
+    function renderBreadcrumbs() {
+      const wrap = $('breadcrumbs');
+      if (state.mode !== 'files') return;
+      wrap.innerHTML = '';
+
+      state.breadcrumbs.forEach(function (crumb, idx) {
+        if (idx > 0) {
+          const sep = document.createElement('span');
+          sep.className = 'crumb-sep';
+          sep.textContent = '›';
+          wrap.appendChild(sep);
+        }
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const isLast = idx === state.breadcrumbs.length - 1;
+        btn.className = 'crumb-btn' + (isLast ? ' current' : '');
+        btn.innerHTML = '<span>' + escapeHtml(crumb.name) + '</span>';
+        btn.title = crumb.name;
+        btn.addEventListener('click', function () {
+          loadFolder(crumb.id);
+        });
+        attachFolderDropTarget(btn, crumb.id);
+        wrap.appendChild(btn);
+      });
+    }
+
+    function renderQuickTree() {
+      const container = $('quickTree');
+      container.innerHTML = '';
+      if (!state.folderTree) return;
+
+      function renderNode(node, depth) {
+        const isLocked = Boolean(node.isLocked);
+        const isUnlocked = isLocked && Boolean(state.unlockedFolders[node.id]);
+        let iconColor = '#d97706';
+        let iconSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="color: ' + iconColor + '; flex-shrink: 0;"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>';
+
+        if (isLocked && !isUnlocked) {
+          iconSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="color: #7c3aed; flex-shrink: 0;"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+        } else if (isLocked && isUnlocked) {
+          iconSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="color: #16a34a; flex-shrink: 0;"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>';
+        }
+
+        const row = document.createElement('div');
+        row.className =
+          'tree-node-row' +
+          (state.mode === 'files' && state.currentFolderId === node.id ? ' active' : '');
+        row.style.paddingLeft = 10 + depth * 14 + 'px';
+        row.innerHTML = iconSvg + '<span class="tree-node-name">' + escapeHtml(node.name) + '</span>';
+        row.title = node.name + (isLocked ? (isUnlocked ? ' (ปลดล็อกแล้ว)' : ' (ล็อกเข้ารหัส)') : '');
+        row.addEventListener('click', function () {
+          if (isLocked && !isUnlocked) {
+            openUnlockFolderModal(node.id, node.name, function () {
+              loadFolder(node.id);
+              loadFolderTree();
+            });
+          } else {
+            loadFolder(node.id);
+          }
+        });
+        attachFolderDropTarget(row, node.id);
+        container.appendChild(row);
+
+        if (Array.isArray(node.children)) {
+          node.children.forEach(function (child) {
+            renderNode(child, depth + 1);
+          });
+        }
+      }
+
+      renderNode(state.folderTree, 0);
+    }
+
+    function renderItems() {
+      const container = $('fileContainer');
+      if (state.items.length === 0) {
+        let title = 'โฟลเดอร์นี้ยังไม่มีไฟล์';
+        let desc = state.lockContext && state.lockContext.isInsideLocked
+          ? 'อัปโหลดหรือลากไฟล์มาวางที่นี่ ระบบจะเข้ารหัส AES-256 ให้ก่อนบันทึกลง Google Drive (สูงสุด 15 MB ต่อไฟล์)'
+          : 'กดปุ่ม "อัปโหลดไฟล์" หรือลากไฟล์จากคอมพิวเตอร์มาวางที่นี่ได้เลย';
+        if (state.mode === 'trash') {
+          title = 'ถังขยะว่างเปล่า';
+          desc = 'รายการที่คุณลบจากเว็บแอปนี้จะมาปรากฏที่นี่เพื่อให้กู้คืนได้';
+        } else if (state.mode === 'search') {
+          title = 'ไม่พบรายการที่ค้นหา';
+          desc = 'ลองเปลี่ยนคำค้นหาหรือเลือกประเภทไฟล์อื่นดูครับ';
+        }
+        container.innerHTML =
+          '<div class="empty-state">' +
+          '<svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.55;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>' +
+          '<h3>' + escapeHtml(title) + '</h3>' +
+          '<p>' + escapeHtml(desc) + '</p>' +
+          '</div>';
+        return;
+      }
+
+      if (state.viewMode === 'grid') {
+        renderGridView(container);
+      } else {
+        renderListView(container);
+      }
+    }
+
+    function buildActionButtonsHtml(item) {
+      if (state.mode === 'trash') {
+        return (
+          '<button type="button" class="btn btn-sm btn-primary" data-action="restore" data-id="' + escapeHtml(item.id) + '">กู้คืน</button>'
+        );
+      }
+      const parts = [];
+      if (item.isFolder) {
+        if (item.isLocked) {
+          if (state.unlockedFolders[item.id]) {
+            parts.push(
+              '<button type="button" class="icon-btn" data-action="manage-lock" data-id="' + escapeHtml(item.id) + '" title="จัดการการล็อกโฟลเดอร์">' +
+              '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>' +
+              '</button>'
+            );
+            parts.push(
+              '<button type="button" class="icon-btn" data-action="relock" data-id="' + escapeHtml(item.id) + '" title="ล็อกโฟลเดอร์ทันที">' +
+              '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>' +
+              '</button>'
+            );
+          } else {
+            parts.push(
+              '<button type="button" class="btn btn-sm" data-action="unlock-folder" data-id="' + escapeHtml(item.id) + '">ปลดล็อก</button>'
+            );
+            return parts.join('');
+          }
+        } else if (!(state.lockContext && state.lockContext.isInsideLocked) && item.id !== state.rootFolderId) {
+          parts.push(
+            '<button type="button" class="icon-btn" data-action="setup-lock" data-id="' + escapeHtml(item.id) + '" title="ล็อกและเข้ารหัสโฟลเดอร์">' +
+            '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>' +
+            '</button>'
+          );
+        }
+      } else {
+        parts.push(
+          '<button type="button" class="icon-btn" data-action="preview" data-id="' + escapeHtml(item.id) + '" title="ดูตัวอย่าง">' +
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>' +
+          '</button>'
+        );
+        parts.push(
+          '<button type="button" class="icon-btn" data-action="download" data-id="' + escapeHtml(item.id) + '" title="ดาวน์โหลด">' +
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>' +
+          '</button>'
+        );
+      }
+
+      parts.push(
+        '<button type="button" class="icon-btn" data-action="rename" data-id="' + escapeHtml(item.id) + '" title="เปลี่ยนชื่อ">' +
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>' +
+        '</button>'
+      );
+      parts.push(
+        '<button type="button" class="icon-btn" data-action="move" data-id="' + escapeHtml(item.id) + '" title="ย้าย">' +
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><polyline points="12 11 15 14 12 17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>' +
+        '</button>'
+      );
+      if (!(item.isFolder && item.isLocked)) {
+        parts.push(
+          '<button type="button" class="icon-btn danger" data-action="trash" data-id="' + escapeHtml(item.id) + '" title="ย้ายไปถังขยะ">' +
+          '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>' +
+          '</button>'
+        );
+      }
+      return parts.join('');
+    }
+
+    function renderListView(container) {
+      const dateHeader = state.mode === 'trash' ? 'วันที่ลบ' : 'แก้ไขล่าสุด';
+      const wrap = document.createElement('div');
+      wrap.className = 'file-table-wrap';
+      wrap.innerHTML =
+        '<table class="file-table">' +
+        '<thead><tr>' +
+        '<th class="col-check"><input type="checkbox" id="selectAllCheckbox" class="item-checkbox" title="เลือกทั้งหมด" /></th>' +
+        '<th class="col-name">ชื่อ</th>' +
+        '<th class="col-size">ขนาด</th>' +
+        '<th class="col-date">' + dateHeader + '</th>' +
+        '<th class="col-actions">จัดการ</th>' +
+        '</tr></thead>' +
+        '<tbody id="fileTableBody"></tbody>' +
+        '</table>';
+
+      container.innerHTML = '';
+      container.appendChild(wrap);
+
+      const tbody = $('fileTableBody');
+      state.items.forEach(function (item) {
+        const icon = getFileIconInfo(item);
+        const isSelected = Boolean(state.selectedMap[item.id]);
+        const tr = document.createElement('tr');
+        tr.className = 'file-row' + (isSelected ? ' selected' : '');
+        tr.setAttribute('data-item-card', item.id);
+
+        const sizeText = item.isFolder ? '-' : (item.size > 0 ? formatBytes(item.size) : '-');
+        const dateText = formatDate(state.mode === 'trash' ? item.deletedAt : item.updatedAt);
+        const subText = state.mode === 'search' && item.parentName ? item.parentName : '';
+        const pillHtml = buildStatusPillHtml(item);
+
+        tr.innerHTML =
+          '<td class="cell-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(item.id) + '" ' + (isSelected ? 'checked' : '') + ' /></td>' +
+          '<td>' +
+          '<button type="button" class="item-name-btn" data-open-id="' + escapeHtml(item.id) + '">' +
+          '<span class="file-badge ' + icon.cls + '">' + icon.svg + '</span>' +
+          '<span class="item-name-meta">' +
+          '<span class="item-name-line">' +
+          '<span class="item-name-text" title="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + '</span>' +
+          pillHtml +
+          '</span>' +
+          (subText ? '<span class="item-sub-text" title="' + escapeHtml(subText) + '">ใน: ' + escapeHtml(subText) + '</span>' : '') +
+          '</span>' +
+          '</button>' +
+          '</td>' +
+          '<td class="cell-meta col-size">' + escapeHtml(sizeText) + '</td>' +
+          '<td class="cell-meta col-date">' + escapeHtml(dateText) + '</td>' +
+          '<td class="cell-actions"><div class="row-actions">' + buildActionButtonsHtml(item) + '</div></td>';
+
+        wireItemEvents(tr, item);
+        tbody.appendChild(tr);
+      });
+
+      const selectAll = $('selectAllCheckbox');
+      if (selectAll) {
+        selectAll.addEventListener('change', function () {
+          const checked = selectAll.checked;
+          state.items.forEach(function (it) {
+            if (checked) {
+              state.selectedMap[it.id] = { id: it.id, isFolder: Boolean(it.isFolder), name: it.name };
+            } else {
+              delete state.selectedMap[it.id];
+            }
+          });
+          updateBulkBar();
+          renderItems();
+        });
+        updateSelectAllCheckbox();
+      }
+    }
+
+    function renderGridView(container) {
+      const grid = document.createElement('div');
+      grid.className = 'file-grid';
+
+      state.items.forEach(function (item) {
+        const icon = getFileIconInfo(item);
+        const isSelected = Boolean(state.selectedMap[item.id]);
+        const card = document.createElement('div');
+        card.className = 'file-card' + (isSelected ? ' selected' : '');
+        card.setAttribute('data-item-card', item.id);
+
+        const sizeText = item.isFolder ? 'โฟลเดอร์' : (item.size > 0 ? formatBytes(item.size) : 'เอกสาร');
+        const dateText = formatDate(state.mode === 'trash' ? item.deletedAt : item.updatedAt);
+        const pillHtml = buildStatusPillHtml(item);
+
+        card.innerHTML =
+          '<div class="file-card-top">' +
+          '<span class="file-badge file-card-icon ' + icon.cls + '">' + icon.svg + '</span>' +
+          '<input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(item.id) + '" ' + (isSelected ? 'checked' : '') + ' />' +
+          '</div>' +
+          '<div class="file-card-name" data-open-id="' + escapeHtml(item.id) + '" title="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + '</div>' +
+          (pillHtml ? '<div>' + pillHtml + '</div>' : '') +
+          '<div class="file-card-meta"><span>' + escapeHtml(sizeText) + '</span><span>' + escapeHtml(dateText.split(' ')[0]) + '</span></div>' +
+          '<div class="file-card-actions">' + buildActionButtonsHtml(item) + '</div>';
+
+        wireItemEvents(card, item);
+        grid.appendChild(card);
+      });
+
+      container.innerHTML = '';
+      container.appendChild(grid);
+    }
+
+    function handleOpenItem(item) {
+      if (state.mode === 'trash') return;
+      if (item.isFolder) {
+        if (item.isLocked && !state.unlockedFolders[item.id]) {
+          openUnlockFolderModal(item.id, item.name, function () {
+            loadFolder(item.id);
+            loadFolderTree();
+          });
+          return;
+        }
+        loadFolder(item.id);
+      } else {
+        openPreview(item);
+      }
+    }
+
+    function wireItemEvents(el, item) {
+      const chk = el.querySelector('[data-check-id]');
+      if (chk) {
+        chk.addEventListener('click', function (e) {
+          e.stopPropagation();
+        });
+        chk.addEventListener('change', function () {
+          toggleSelectItem(item, chk.checked);
+        });
+      }
+
+      const openTrigger = el.querySelector('[data-open-id]');
+      if (openTrigger) {
+        openTrigger.addEventListener('click', function (e) {
+          e.stopPropagation();
+          handleOpenItem(item);
+        });
+      }
+
+      if (state.viewMode === 'grid') {
+        el.addEventListener('click', function (e) {
+          if (e.target.closest('button') || e.target.closest('input')) return;
+          handleOpenItem(item);
+        });
+      }
+
+      const actionBtns = el.querySelectorAll('[data-action]');
+      actionBtns.forEach(function (btn) {
+        btn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          const act = btn.getAttribute('data-action');
+          if (act === 'preview') openPreview(item);
+          else if (act === 'download') downloadFile(item);
+          else if (act === 'rename') openRenameModal(item);
+          else if (act === 'move') openMoveModal([{ id: item.id, isFolder: Boolean(item.isFolder), name: item.name }]);
+          else if (act === 'trash') confirmTrash([{ id: item.id, isFolder: Boolean(item.isFolder), name: item.name }]);
+          else if (act === 'restore') restoreItems([{ id: item.id, isFolder: Boolean(item.isFolder), name: item.name }]);
+          else if (act === 'setup-lock') openSetupFolderLockModal(item);
+          else if (act === 'unlock-folder') {
+            openUnlockFolderModal(item.id, item.name, function () {
+              loadFolder(item.id);
+              loadFolderTree();
+            });
+          } else if (act === 'relock') relockFolder(item.id);
+          else if (act === 'manage-lock') openManageLockModal(item.id, item.name);
+        });
+      });
+
+      if (state.mode !== 'trash') {
+        el.setAttribute('draggable', 'true');
+        el.addEventListener('dragstart', function (e) {
+          let dragPayload;
+          if (state.selectedMap[item.id]) {
+            dragPayload = getSelectedItemsArray();
+          } else {
+            dragPayload = [{ id: item.id, isFolder: Boolean(item.isFolder), name: item.name }];
+          }
+          state.internalDragItems = dragPayload;
+          e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(dragPayload));
+          e.dataTransfer.effectAllowed = 'move';
+        });
+        el.addEventListener('dragend', function () {
+          state.internalDragItems = null;
+          document.querySelectorAll('.drop-target').forEach(function (n) {
+            n.classList.remove('drop-target');
+          });
+        });
+
+        if (item.isFolder) {
+          attachFolderDropTarget(el, item.id);
+        }
+      }
+    }
+
+    function isInternalDrag(e) {
+      if (state.internalDragItems) return true;
+      if (!e.dataTransfer || !e.dataTransfer.types) return false;
+      for (let i = 0; i < e.dataTransfer.types.length; i++) {
+        if (e.dataTransfer.types[i] === INTERNAL_DRAG_MIME) return true;
+      }
+      return false;
+    }
+
+    function hasExternalFiles(e) {
+      if (isInternalDrag(e)) return false;
+      if (!e.dataTransfer || !e.dataTransfer.types) return false;
+      for (let i = 0; i < e.dataTransfer.types.length; i++) {
+        if (e.dataTransfer.types[i] === 'Files') return true;
+      }
+      return false;
+    }
+
+    function attachFolderDropTarget(el, destFolderId) {
+      el.addEventListener('dragover', function (e) {
+        if (!isInternalDrag(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'move';
+        el.classList.add('drop-target');
+      });
+      el.addEventListener('dragleave', function () {
+        el.classList.remove('drop-target');
+      });
+      el.addEventListener('drop', function (e) {
+        if (!isInternalDrag(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        el.classList.remove('drop-target');
+        let items = state.internalDragItems;
+        if (!items) {
+          try {
+            items = JSON.parse(e.dataTransfer.getData(INTERNAL_DRAG_MIME));
+          } catch (err) {
+            items = null;
+          }
+        }
+        state.internalDragItems = null;
+        if (!Array.isArray(items) || items.length === 0) return;
+        if (items.some(function (it) { return it.isFolder && it.id === destFolderId; })) {
+          showToast('ไม่สามารถย้ายโฟลเดอร์เข้าไปในตัวเองได้', 'error');
+          return;
+        }
+        performMoveItems(items, destFolderId);
+      });
+    }
+
+    // ================= Folder Lock & Encryption Flows =================
+
+    function openSetupFolderLockModal(folderItem) {
+      try {
+        VaultCrypto.ensureSupported();
+      } catch (err) {
+        showToast(err.message, 'error');
+        return;
+      }
+      state.setupLockTarget = folderItem;
+      $('setupLockFolderName').textContent = 'โฟลเดอร์: ' + folderItem.name;
+      $('setupLockPassword').value = '';
+      $('setupLockPasswordConfirm').value = '';
+      $('setupEncryptExistingCheck').checked = true;
+      $('setupLockError').classList.add('hidden');
+      $('setupBatchProgress').classList.add('hidden');
+      $('setupLockSubmitBtn').disabled = false;
+      $('setupLockCancelBtn').disabled = false;
+      setModalOpen('folderLockSetupModal', true);
+      setTimeout(function () {
+        $('setupLockPassword').focus();
+      }, 60);
+    }
+
+    function openUnlockFolderModal(folderId, folderName, afterUnlockCallback) {
+      state.unlockTarget = {
+        folderId: folderId,
+        folderName: folderName || 'โฟลเดอร์ส่วนตัว',
+        afterUnlockCallback: afterUnlockCallback || null
+      };
+      $('unlockFolderTitle').textContent = state.unlockTarget.folderName;
+      $('unlockFolderPassword').value = '';
+      $('unlockFolderError').classList.add('hidden');
+      $('unlockFolderSubmitBtn').disabled = false;
+      setModalOpen('folderUnlockModal', true);
+      setTimeout(function () {
+        $('unlockFolderPassword').focus();
+      }, 60);
+    }
+
+    function relockFolder(lockRootId) {
+      const info = state.unlockedFolders[lockRootId];
+      delete state.unlockedFolders[lockRootId];
+      const promise = info && info.folderToken
+        ? callServer('lockFolderSession', state.token, info.folderToken).catch(function () {})
+        : Promise.resolve();
+
+      promise.then(function () {
+        showToast('ล็อกโฟลเดอร์เรียบร้อยแล้ว', 'success');
+        if (state.lockContext && state.lockContext.lockRootId === lockRootId) {
+          state.lockContext = { isInsideLocked: false, lockRootId: '', lockRootName: '' };
+          loadFolder(state.rootFolderId);
+        } else {
+          refreshCurrentView();
+        }
+        loadFolderTree();
+      });
+    }
+
+    function openManageLockModal(lockRootId, lockRootName) {
+      state.manageLockRootId = lockRootId;
+      state.manageLockRootName = lockRootName || (state.unlockedFolders[lockRootId] && state.unlockedFolders[lockRootId].lockRootName) || 'โฟลเดอร์เข้ารหัส';
+      $('manageLockFolderLabel').textContent = 'โฟลเดอร์: ' + state.manageLockRootName;
+      $('manageCurrentPass').value = '';
+      $('manageNewPass').value = '';
+      $('manageNewPassConfirm').value = '';
+      $('manageRemovePass').value = '';
+      $('manageLockError').classList.add('hidden');
+      $('manageBatchProgress').classList.add('hidden');
+      setModalOpen('folderLockManageModal', true);
+    }
+
+    function encryptPlainFilesBatch(files, dekKey, labelEl, fillEl) {
+      let done = 0;
+      let skipped = 0;
+      let failed = 0;
+      const total = files.length;
+
+      function updateProgress(msg) {
+        const pct = total > 0 ? Math.round((done / total) * 100) : 100;
+        labelEl.textContent = msg + ' (' + done + '/' + total + ')';
+        fillEl.style.width = pct + '%';
+      }
+
+      function next(idx) {
+        if (idx >= total) {
+          return Promise.resolve({ encrypted: total - skipped - failed, skipped: skipped, failed: failed });
+        }
+        const f = files[idx];
+        if (f.mimeType && f.mimeType.indexOf('application/vnd.google-apps.') === 0) {
+          skipped++;
+          done++;
+          updateProgress('ข้ามเอกสาร Google Docs: ' + f.name);
+          return next(idx + 1);
+        }
+        if (f.size > MAX_VAULT_FILE_BYTES) {
+          skipped++;
+          done++;
+          updateProgress('ข้ามไฟล์ใหญ่เกิน 15 MB: ' + f.name);
+          return next(idx + 1);
+        }
+
+        updateProgress('กำลังเข้ารหัส: ' + f.name);
+        return callServer('getFilePreviewData', state.token, f.id, getFolderTokensMap())
+          .then(function (data) {
+            if (data.tooLarge || data.isGoogleDoc || !data.base64) {
+              skipped++;
+              return null;
+            }
+            const rawBytes = VaultCrypto.base64ToUint8(data.base64);
+            const meta = {
+              name: data.name || f.name,
+              mimeType: data.mimeType || f.mimeType || 'application/octet-stream',
+              size: rawBytes.length
+            };
+            return Promise.all([
+              VaultCrypto.encryptFileBytes(rawBytes.buffer, dekKey),
+              VaultCrypto.encryptMeta(meta, dekKey)
+            ]).then(function (pair) {
+              const vaultName = VaultCrypto.randomVaultFileName();
+              const encBase64 = VaultCrypto.uint8ToBase64(pair[0]);
+              return callServer('replaceWithEncryptedFile', state.token, f.id, vaultName, encBase64, pair[1], getFolderTokensMap());
+            });
+          })
+          .catch(function () {
+            failed++;
+          })
+          .then(function () {
+            done++;
+            updateProgress('ดำเนินการแล้ว');
+            return next(idx + 1);
+          });
+      }
+
+      return next(0);
+    }
+
+    function decryptAllFilesBatch(files, dekKey, labelEl, fillEl) {
+      let done = 0;
+      let failed = 0;
+      const total = files.length;
+
+      function updateProgress(msg) {
+        const pct = total > 0 ? Math.round((done / total) * 100) : 100;
+        labelEl.textContent = msg + ' (' + done + '/' + total + ')';
+        fillEl.style.width = pct + '%';
+      }
+
+      function next(idx) {
+        if (idx >= total) {
+          return Promise.resolve({ decrypted: total - failed, failed: failed });
+        }
+        const f = files[idx];
+        updateProgress('กำลังถอดรหัสไฟล์ที่ ' + (idx + 1));
+        return callServer('getFilePreviewData', state.token, f.id, getFolderTokensMap())
+          .then(function (data) {
+            if (!data.base64) {
+              throw new Error('ไม่พบข้อมูลไฟล์');
+            }
+            const encBytes = VaultCrypto.base64ToUint8(data.base64);
+            return Promise.all([
+              VaultCrypto.decryptFileBytes(encBytes, dekKey),
+              VaultCrypto.decryptMeta(data.encMeta || f.encMeta, dekKey)
+            ]).then(function (pair) {
+              const plainBytes = pair[0];
+              const meta = pair[1] || { name: 'decrypted_' + idx, mimeType: 'application/octet-stream' };
+              const plainBase64 = VaultCrypto.uint8ToBase64(plainBytes);
+              return callServer(
+                'replaceWithDecryptedFile',
+                state.token,
+                f.id,
+                meta.name,
+                meta.mimeType || 'application/octet-stream',
+                plainBase64,
+                getFolderTokensMap()
+              );
+            });
+          })
+          .catch(function () {
+            failed++;
+          })
+          .then(function () {
+            done++;
+            updateProgress('ดำเนินการแล้ว');
+            return next(idx + 1);
+          });
+      }
+
+      return next(0);
+    }
+
+    function runEncryptExistingInCurrentLock(lockRootId, labelEl, fillEl, progressBox, onDone) {
+      const unlocked = state.unlockedFolders[lockRootId];
+      if (!unlocked || !unlocked.dekKey) {
+        showToast('กรุณาปลดล็อกโฟลเดอร์ก่อน', 'error');
+        return;
+      }
+      state.vaultBusy = true;
+      progressBox.classList.remove('hidden');
+      labelEl.textContent = 'กำลังสแกนหาไฟล์ที่ยังไม่เข้ารหัส...';
+      fillEl.style.width = '10%';
+
+      callServer('listFolderFilesByEncryption', state.token, lockRootId, false, getFolderTokensMap())
+        .then(function (res) {
+          const files = res.files || [];
+          if (files.length === 0) {
+            fillEl.style.width = '100%';
+            labelEl.textContent = 'ทุกไฟล์ในโฟลเดอร์นี้ถูกเข้ารหัสเรียบร้อยแล้ว';
+            showToast('ไม่มีไฟล์ที่ต้องเข้ารหัสเพิ่มเติม', 'success');
+            return { encrypted: 0, skipped: 0, failed: 0 };
+          }
+          return encryptPlainFilesBatch(files, unlocked.dekKey, labelEl, fillEl);
+        })
+        .then(function (summary) {
+          if (summary.encrypted > 0) {
+            showToast(
+              'เข้ารหัสสำเร็จ ' + summary.encrypted + ' ไฟล์' +
+              (summary.skipped ? ' (ข้าม ' + summary.skipped + ')' : '') +
+              (summary.failed ? ' (ล้มเหลว ' + summary.failed + ')' : '') +
+              ' — ไฟล์เดิมถูกย้ายไปถังขยะ Drive',
+              'success'
+            );
+          } else if (summary.skipped > 0 || summary.failed > 0) {
+            showToast('ข้าม ' + summary.skipped + ' ไฟล์, ล้มเหลว ' + summary.failed + ' ไฟล์', 'error');
+          }
+        })
+        .catch(function (err) {
+          showToast(err.message, 'error');
+        })
+        .then(function () {
+          state.vaultBusy = false;
+          if (typeof onDone === 'function') onDone();
+        });
+    }
+
+    // ================= Upload Queue =================
+
+    function handleFilesUpload(fileList) {
+      if (state.mode === 'trash') {
+        showToast('กรุณาออกจากหน้าถังขยะก่อนอัปโหลดไฟล์', 'error');
+        return;
+      }
+      const files = Array.prototype.slice.call(fileList || []);
+      if (files.length === 0) return;
+
+      const targetFolderId = state.currentFolderId || state.rootFolderId;
+      const isVaultUpload = Boolean(state.lockContext && state.lockContext.isInsideLocked);
+      const lockRootId = isVaultUpload ? state.lockContext.lockRootId : '';
+      const limitBytes = isVaultUpload ? MAX_VAULT_FILE_BYTES : MAX_UPLOAD_BYTES;
+      const limitLabel = isVaultUpload ? 'เกิน 15 MB (เข้ารหัส)' : 'เกิน 25 MB';
+
+      files.forEach(function (file) {
+        const job = {
+          id: 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+          file: file,
+          name: file.name,
+          targetFolderId: targetFolderId,
+          isVaultUpload: isVaultUpload,
+          lockRootId: lockRootId,
+          status: file.size > limitBytes ? 'error' : 'pending',
+          progress: file.size > limitBytes ? 100 : 0,
+          message: file.size > limitBytes ? limitLabel : 'รอคิว'
+        };
+        state.uploadQueue.push(job);
+      });
+
+      renderUploadPanel();
+      if (!state.uploading) {
+        processUploadQueue();
+      }
+    }
+
+    function renderUploadPanel() {
+      const panel = $('uploadPanel');
+      const body = $('uploadPanelBody');
+      if (state.uploadQueue.length === 0) {
+        panel.classList.add('hidden');
+        return;
+      }
+      panel.classList.remove('hidden');
+
+      const doneCount = state.uploadQueue.filter(function (j) { return j.status === 'done' || j.status === 'error'; }).length;
+      const total = state.uploadQueue.length;
+      $('uploadPanelTitle').textContent =
+        doneCount === total
+          ? 'อัปโหลดเสร็จสิ้น (' + doneCount + '/' + total + ')'
+          : 'กำลังอัปโหลด (' + doneCount + '/' + total + ')';
+
+      body.innerHTML = state.uploadQueue
+        .map(function (job) {
+          let cls = 'upload-status-run';
+          let barCls = '';
+          if (job.status === 'done') { cls = 'upload-status-ok'; barCls = ' done'; }
+          else if (job.status === 'error') { cls = 'upload-status-err'; barCls = ' error'; }
+
+          return (
+            '<div class="upload-item">' +
+            '<div class="upload-item-row">' +
+            '<span class="upload-item-name" title="' + escapeHtml(job.name) + '">' + escapeHtml(job.name) + '</span>' +
+            '<span class="' + cls + '">' + escapeHtml(job.message) + '</span>' +
+            '</div>' +
+            '<div class="progress-track"><div class="progress-fill' + barCls + '" style="width:' + job.progress + '%"></div></div>' +
+            '</div>'
+          );
+        })
+        .join('');
+    }
+
+    function readFileAsBase64(file) {
+      return new Promise(function (resolve, reject) {
+        const reader = new FileReader();
+        reader.onload = function () {
+          const result = String(reader.result || '');
+          const idx = result.indexOf('base64,');
+          resolve(idx !== -1 ? result.slice(idx + 7) : result);
+        };
+        reader.onerror = function () {
+          reject(new Error('อ่านไฟล์ไม่สำเร็จ'));
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function readFileAsArrayBuffer(file) {
+      return new Promise(function (resolve, reject) {
+        const reader = new FileReader();
+        reader.onload = function () {
+          resolve(reader.result);
+        };
+        reader.onerror = function () {
+          reject(new Error('อ่านไฟล์ไม่สำเร็จ'));
+        };
+        reader.readAsArrayBuffer(file);
+      });
+    }
+
+    function processUploadQueue() {
+      const next = state.uploadQueue.find(function (j) { return j.status === 'pending'; });
+      if (!next) {
+        state.uploading = false;
+        renderUploadPanel();
+        if (state.mode === 'files') {
+          loadFolder(state.currentFolderId || state.rootFolderId);
+        }
+        refreshStorage();
+        return;
+      }
+
+      state.uploading = true;
+      next.status = 'running';
+      next.progress = 20;
+      next.message = next.isVaultUpload ? 'กำลังเข้ารหัส AES-256...' : 'กำลังอ่านไฟล์...';
+      renderUploadPanel();
+
+      let uploadPromise;
+      if (next.isVaultUpload) {
+        const dekKey = getUnlockedKeyFor(next.lockRootId);
+        if (!dekKey) {
+          uploadPromise = Promise.reject(new Error('โฟลเดอร์ยังไม่ได้ปลดล็อก'));
+        } else {
+          uploadPromise = readFileAsArrayBuffer(next.file).then(function (buf) {
+            const meta = {
+              name: next.name,
+              mimeType: next.file.type || 'application/octet-stream',
+              size: buf.byteLength
+            };
+            return Promise.all([
+              VaultCrypto.encryptFileBytes(buf, dekKey),
+              VaultCrypto.encryptMeta(meta, dekKey)
+            ]).then(function (pair) {
+              next.progress = 65;
+              next.message = 'กำลังอัปโหลดไฟล์เข้ารหัส...';
+              renderUploadPanel();
+              return callServer(
+                'uploadFile',
+                state.token,
+                next.targetFolderId,
+                VaultCrypto.randomVaultFileName(),
+                'application/octet-stream',
+                VaultCrypto.uint8ToBase64(pair[0]),
+                getFolderTokensMap(),
+                pair[1]
+              );
+            });
+          });
+        }
+      } else {
+        uploadPromise = readFileAsBase64(next.file).then(function (base64) {
+          next.progress = 65;
+          next.message = 'กำลังอัปโหลด...';
+          renderUploadPanel();
+          return callServer(
+            'uploadFile',
+            state.token,
+            next.targetFolderId,
+            next.name,
+            next.file.type || 'application/octet-stream',
+            base64,
+            getFolderTokensMap()
+          );
+        });
+      }
+
+      uploadPromise
+        .then(function () {
+          next.status = 'done';
+          next.progress = 100;
+          next.message = next.isVaultUpload ? 'เข้ารหัสแล้ว' : 'สำเร็จ';
+        })
+        .catch(function (err) {
+          next.status = 'error';
+          next.progress = 100;
+          next.message = err.message || 'ผิดพลาด';
+        })
+        .then(function () {
+          renderUploadPanel();
+          processUploadQueue();
+        });
+    }
+
+    // ================= Actions: Create / Rename / Move / Trash / Restore =================
+
+    function openNewFolderModal() {
+      if (state.mode === 'trash') return;
+      $('newFolderNameInput').value = '';
+      setModalOpen('newFolderModal', true);
+      setTimeout(function () {
+        $('newFolderNameInput').focus();
+      }, 60);
+    }
+
+    function openRenameModal(item) {
+      state.renameTarget = item;
+      $('renameInput').value = item.name;
+      setModalOpen('renameModal', true);
+      setTimeout(function () {
+        const input = $('renameInput');
+        input.focus();
+        input.select();
+      }, 60);
+    }
+
+    function openMoveModal(items) {
+      state.moveItemsTarget = items;
+      state.moveSelectedDestId = state.rootFolderId;
+      $('moveSummaryText').textContent = 'กำลังจะย้าย ' + items.length + ' รายการ เลือกโฟลเดอร์ปลายทางด้านล่าง:';
+      $('moveTreeBox').innerHTML = '<div style="padding: 18px; text-align: center;"><div class="spinner spinner-sm" style="margin: 0 auto 8px;"></div>กำลังโหลดโฟลเดอร์...</div>';
+      setModalOpen('moveModal', true);
+
+      callServer('getFolderTree', state.token, getFolderTokensMap())
+        .then(function (res) {
+          state.folderTree = res.tree || null;
+          renderQuickTree();
+          renderMoveTree(state.folderTree);
+        })
+        .catch(function (err) {
+          $('moveTreeBox').innerHTML = '<div class="form-error" style="padding: 12px;">' + escapeHtml(err.message) + '</div>';
+        });
+    }
+
+    function renderMoveTree(rootNode) {
+      const box = $('moveTreeBox');
+      box.innerHTML = '';
+      if (!rootNode) return;
+
+      const movingFolderIds = {};
+      state.moveItemsTarget.forEach(function (it) {
+        if (it.isFolder) movingFolderIds[it.id] = true;
+      });
+
+      function walk(node, depth, insideMovedFolder) {
+        const isLockedAndClosed = Boolean(node.isLocked && !state.unlockedFolders[node.id]);
+        const disabled = insideMovedFolder || Boolean(movingFolderIds[node.id]) || isLockedAndClosed;
+        const row = document.createElement('div');
+        row.className =
+          'move-tree-item' +
+          (state.moveSelectedDestId === node.id ? ' selected' : '') +
+          (disabled ? ' disabled' : '');
+        row.style.paddingLeft = 10 + depth * 18 + 'px';
+        row.innerHTML =
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="color: ' + (node.isLocked ? '#7c3aed' : '#d97706') + '; flex-shrink: 0;"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>' +
+          '<span>' + escapeHtml(node.name) + (isLockedAndClosed ? ' (ล็อกอยู่)' : '') + '</span>';
+
+        if (!disabled) {
+          row.addEventListener('click', function () {
+            state.moveSelectedDestId = node.id;
+            box.querySelectorAll('.move-tree-item').forEach(function (el) {
+              el.classList.remove('selected');
+            });
+            row.classList.add('selected');
+          });
+        }
+        box.appendChild(row);
+
+        if (Array.isArray(node.children)) {
+          node.children.forEach(function (child) {
+            walk(child, depth + 1, disabled);
+          });
+        }
+      }
+
+      walk(rootNode, 0, false);
+    }
+
+    function performMoveItems(items, targetFolderId) {
+      return callServer('moveItems', state.token, items, targetFolderId, getFolderTokensMap())
+        .then(function (res) {
+          if (res.movedCount > 0) {
+            showToast('ย้ายสำเร็จ ' + res.movedCount + ' รายการ', 'success');
+          }
+          if (res.errors && res.errors.length > 0) {
+            showToast(res.errors[0], 'error');
+          }
+          clearSelection();
+          loadFolderTree();
+          return refreshCurrentView();
+        })
+        .catch(function (err) {
+          showToast(err.message, 'error');
+        });
+    }
+
+    function confirmTrash(items) {
+      const label =
+        items.length === 1
+          ? 'ต้องการย้าย "' + items[0].name + '" ไปยังถังขยะใช่หรือไม่?'
+          : 'ต้องการย้ายทั้ง ' + items.length + ' รายการไปยังถังขยะใช่หรือไม่?';
+
+      $('confirmTitle').textContent = 'ย้ายไปถังขยะ';
+      $('confirmMessage').textContent = label + ' (คุณสามารถกู้คืนได้จากเมนูถังขยะ)';
+      state.confirmCallback = function () {
+        return callServer('trashItems', state.token, items, getFolderTokensMap())
+          .then(function (res) {
+            if (res.trashedCount > 0) {
+              showToast('ย้ายลงถังขยะแล้ว ' + res.trashedCount + ' รายการ', 'success');
+            }
+            if (res.errors && res.errors.length > 0) {
+              showToast(res.errors[0], 'error');
+            }
+            clearSelection();
+            loadFolderTree();
+            return refreshCurrentView();
+          })
+          .catch(function (err) {
+            showToast(err.message, 'error');
+          });
+      };
+      setModalOpen('confirmModal', true);
+    }
+
+    function restoreItems(items) {
+      return callServer('restoreFromTrash', state.token, items, getFolderTokensMap())
+        .then(function (res) {
+          if (res.restoredCount > 0) {
+            showToast('กู้คืนแล้ว ' + res.restoredCount + ' รายการ', 'success');
+          }
+          if (res.errors && res.errors.length > 0) {
+            showToast(res.errors[0], 'error');
+          }
+          clearSelection();
+          loadFolderTree();
+          return loadTrash();
+        })
+        .catch(function (err) {
+          showToast(err.message, 'error');
+        });
+    }
+
+    function refreshCurrentView() {
+      if (state.mode === 'trash') return loadTrash();
+      if (state.mode === 'search') return runSearch();
+      return loadFolder(state.currentFolderId || state.rootFolderId);
+    }
+
+    // ================= Preview & Download (รองรับไฟล์เข้ารหัส) =================
+
+    function decryptServerFileData(data) {
+      const dekKey = getUnlockedKeyFor(data.lockRootId || (state.lockContext && state.lockContext.lockRootId));
+      if (!dekKey) {
+        return Promise.reject(new Error('กรุณาปลดล็อกโฟลเดอร์ก่อนเปิดไฟล์นี้'));
+      }
+      const encBytes = VaultCrypto.base64ToUint8(data.base64);
+      return Promise.all([
+        VaultCrypto.decryptFileBytes(encBytes, dekKey),
+        VaultCrypto.decryptMeta(data.encMeta, dekKey)
+      ]).then(function (pair) {
+        const plainBytes = pair[0];
+        const meta = pair[1] || { name: data.name || 'file', mimeType: 'application/octet-stream', size: plainBytes.length };
+        return {
+          bytes: plainBytes,
+          name: meta.name || data.name,
+          mimeType: meta.mimeType || 'application/octet-stream',
+          size: plainBytes.length,
+          url: data.url
+        };
+      });
+    }
+
+    function openPreview(item) {
+      state.previewItem = item;
+      clearPreviewObjectUrl();
+      $('previewTitle').textContent = item.name;
+      $('previewMeta').textContent = (item.size > 0 ? formatBytes(item.size) + ' • ' : '') + (item.mimeType || '');
+      $('previewDriveLink').href = item.url || '#';
+      $('previewDriveLink').classList.toggle('hidden', Boolean(item.isEncrypted));
+      $('previewBody').innerHTML =
+        '<div style="text-align:center;"><div class="spinner" style="margin: 0 auto 10px;"></div><div>' +
+        (item.isEncrypted ? 'กำลังดาวน์โหลดและถอดรหัส AES-256...' : 'กำลังโหลดตัวอย่างไฟล์...') +
+        '</div></div>';
+      setModalOpen('previewModal', true);
+
+      callServer('getFilePreviewData', state.token, item.id, getFolderTokensMap())
+        .then(function (data) {
+          if (state.previewItem !== item) return;
+          if (data.isEncrypted && data.base64) {
+            return decryptServerFileData(data).then(function (plain) {
+              if (state.previewItem !== item) return;
+              const blob = new Blob([plain.bytes], { type: plain.mimeType });
+              $('previewTitle').textContent = plain.name;
+              $('previewMeta').textContent = formatBytes(plain.size) + ' • ' + plain.mimeType + ' • เข้ารหัส AES-256';
+              renderPreviewFromBlob(blob, plain.name, plain.mimeType, plain.size, plain.bytes);
+            });
+          }
+
+          const body = $('previewBody');
+          const mime = String(data.mimeType || '').toLowerCase();
+          $('previewDriveLink').href = data.url || item.url || '#';
+
+          if (data.isGoogleDoc) {
+            body.innerHTML =
+              '<div class="preview-fallback">' +
+              '<h3>เอกสาร Google Workspace</h3>' +
+              '<p style="color: var(--text-muted); margin: 0;">ไฟล์ประเภทนี้สามารถเปิดแก้ไขหรือดูตัวอย่างได้อย่างสมบูรณ์บน Google Drive</p>' +
+              '<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noopener" class="btn btn-primary">เปิดดูใน Google Drive</a>' +
+              '</div>';
+            return;
+          }
+
+          if (data.tooLarge) {
+            body.innerHTML =
+              '<div class="preview-fallback">' +
+              '<h3>ไฟล์มีขนาดใหญ่เกิน 15 MB</h3>' +
+              '<p style="color: var(--text-muted); margin: 0;">ขนาดไฟล์ ' + escapeHtml(formatBytes(data.size)) + ' กรุณาเปิดดูตัวอย่างหรือดาวน์โหลดผ่าน Google Drive โดยตรง</p>' +
+              '<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noopener" class="btn btn-primary">เปิดใน Google Drive</a>' +
+              '</div>';
+            return;
+          }
+
+          if (data.isText) {
+            const pre = document.createElement('pre');
+            pre.className = 'preview-text';
+            pre.textContent = data.textContent;
+            body.innerHTML = '';
+            body.appendChild(pre);
+            return;
+          }
+
+          if (data.base64) {
+            const blob = base64ToBlob(data.base64, data.mimeType);
+            renderPreviewFromBlob(blob, data.name, data.mimeType, data.size, null);
+            return;
+          }
+
+          body.innerHTML =
+            '<div class="preview-fallback">' +
+            '<h3>ไม่รองรับการแสดงตัวอย่างไฟล์ประเภทนี้</h3>' +
+            '<p style="color: var(--text-muted); margin: 0;">กดปุ่มดาวน์โหลดเพื่อเปิดใช้งานบนเครื่องของคุณ</p>' +
+            '</div>';
+        })
+        .catch(function (err) {
+          $('previewBody').innerHTML =
+            '<div class="preview-fallback"><h3>โหลดตัวอย่างไม่สำเร็จ</h3><p style="color: var(--danger); margin: 0;">' +
+            escapeHtml(err.message) +
+            '</p></div>';
+        });
+    }
+
+    function renderPreviewFromBlob(blob, name, mimeType, size, plainBytes) {
+      const body = $('previewBody');
+      const mime = String(mimeType || '').toLowerCase();
+
+      if (mime.indexOf('image/') === 0) {
+        state.previewObjectUrl = URL.createObjectURL(blob);
+        body.innerHTML = '<img class="preview-image" src="' + state.previewObjectUrl + '" alt="' + escapeHtml(name) + '" />';
+        return;
+      }
+
+      if (mime === 'application/pdf') {
+        state.previewObjectUrl = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
+        body.innerHTML = '<iframe class="preview-frame" src="' + state.previewObjectUrl + '" title="' + escapeHtml(name) + '"></iframe>';
+        return;
+      }
+
+      if (plainBytes && isTextMimeOrExtClient(mimeType, name) && size <= 1024 * 1024) {
+        const pre = document.createElement('pre');
+        pre.className = 'preview-text';
+        pre.textContent = new TextDecoder().decode(plainBytes);
+        body.innerHTML = '';
+        body.appendChild(pre);
+        return;
+      }
+
+      if (mime.indexOf('audio/') === 0) {
+        state.previewObjectUrl = URL.createObjectURL(blob);
+        body.innerHTML = '<audio controls src="' + state.previewObjectUrl + '" style="width: 100%; max-width: 480px;"></audio>';
+        return;
+      }
+
+      if (mime.indexOf('video/') === 0) {
+        state.previewObjectUrl = URL.createObjectURL(blob);
+        body.innerHTML = '<video controls src="' + state.previewObjectUrl + '" style="max-width: 100%; max-height: 100%; border-radius: 8px;"></video>';
+        return;
+      }
+
+      body.innerHTML =
+        '<div class="preview-fallback">' +
+        '<h3>ไม่รองรับการแสดงตัวอย่างไฟล์ประเภทนี้</h3>' +
+        '<p style="color: var(--text-muted); margin: 0;">ขนาด ' + escapeHtml(formatBytes(size)) + ' • กดปุ่มดาวน์โหลดเพื่อเปิดใช้งานบนเครื่องของคุณ</p>' +
+        '</div>';
+    }
+
+    function downloadFile(item) {
+      if (item.mimeType && item.mimeType.indexOf('application/vnd.google-apps.') === 0) {
+        window.open(item.downloadUrl || item.url, '_blank', 'noopener');
+        return;
+      }
+      showToast(item.isEncrypted ? 'กำลังถอดรหัสไฟล์เพื่อดาวน์โหลด...' : 'กำลังเตรียมไฟล์ดาวน์โหลด...');
+      callServer('getFilePreviewData', state.token, item.id, getFolderTokensMap())
+        .then(function (data) {
+          if (data.isEncrypted && data.base64) {
+            return decryptServerFileData(data).then(function (plain) {
+              const blob = new Blob([plain.bytes], { type: plain.mimeType });
+              triggerDownloadBlob(blob, plain.name);
+            });
+          }
+          if (data.tooLarge || data.isGoogleDoc || !data.base64) {
+            window.open(data.downloadUrl || data.url || item.url, '_blank', 'noopener');
+            return;
+          }
+          const blob = base64ToBlob(data.base64, data.mimeType);
+          triggerDownloadBlob(blob, data.name || item.name);
+        })
+        .catch(function (err) {
+          showToast(err.message, 'error');
+        });
+    }
+
+    // ================= Settings =================
+
+    function openSettingsModal() {
+      $('settingsCurrentPass').value = '';
+      $('settingsNewPass').value = '';
+      $('settingsNewPassConfirm').value = '';
+      $('settingsRootFolderInput').value = '';
+      $('settingsCurrentRootText').textContent = 'โฟลเดอร์ปัจจุบัน: ' + state.rootFolderName + ' (' + state.rootFolderId + ')';
+      setModalOpen('settingsModal', true);
+    }
+
+    // ================= Mobile Sidebar =================
+
+    function openMobileSidebar() {
+      $('sidebar').classList.add('open');
+      $('sidebarBackdrop').classList.add('open');
+    }
+
+    function closeMobileSidebar() {
+      $('sidebar').classList.remove('open');
+      $('sidebarBackdrop').classList.remove('open');
+    }
+
+    // ================= Init & Event Listeners =================
+
+    function bindEvents() {
+      document.querySelectorAll('[data-close-modal]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setModalOpen(btn.getAttribute('data-close-modal'), false);
+        });
+      });
+
+      document.querySelectorAll('.modal-backdrop').forEach(function (backdrop) {
+        backdrop.addEventListener('click', function (e) {
+          if (e.target === backdrop) {
+            setModalOpen(backdrop.id, false);
+          }
+        });
+      });
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+          document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach(function (m) {
+            setModalOpen(m.id, false);
+          });
+        }
+      });
+
+      // Setup initial password form (first time)
+      $('setupPassForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        const pass = $('setupPassInput').value;
+        const confirm = $('setupPassConfirmInput').value;
+        const errEl = $('setupPassError');
+        const btn = $('setupPassSubmitBtn');
+        errEl.classList.add('hidden');
+
+        if (pass.length < 4) {
+          errEl.textContent = 'กรุณาตั้งรหัสผ่านอย่างน้อย 4 ตัวอักษร';
+          errEl.classList.remove('hidden');
+          return;
+        }
+        if (pass !== confirm) {
+          errEl.textContent = 'รหัสผ่านทั้งสองช่องไม่ตรงกัน';
+          errEl.classList.remove('hidden');
+          return;
+        }
+
+        btn.disabled = true;
+        callServer('setupInitialPassword', pass)
+          .then(function (res) {
+            state.token = res.token || '';
+            showToast('ตั้งรหัสผ่านเริ่มต้นเรียบร้อยแล้ว', 'success');
+            bootstrapApp();
+          })
+          .catch(function (err) {
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      // Lock screen form
+      $('lockForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        const pass = $('lockPasswordInput').value;
+        const btn = $('lockSubmitBtn');
+        btn.disabled = true;
+        $('lockError').classList.add('hidden');
+
+        callServer('unlockWithPassword', pass)
+          .then(function (res) {
+            if (res.needsSetup) {
+              showSetupPassScreen();
+              return;
+            }
+            if (!res.ok) {
+              $('lockError').textContent = res.message || 'รหัสผ่านไม่ถูกต้อง';
+              $('lockError').classList.remove('hidden');
+              return;
+            }
+            state.token = res.token || '';
+            bootstrapApp();
+          })
+          .catch(function (err) {
+            $('lockError').textContent = err.message;
+            $('lockError').classList.remove('hidden');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      // Folder Lock Context Banner
+      $('bannerEncryptPlainBtn').addEventListener('click', function () {
+        if (!state.lockContext || !state.lockContext.lockRootId) return;
+        openManageLockModal(state.lockContext.lockRootId, state.lockContext.lockRootName);
+        runEncryptExistingInCurrentLock(
+          state.lockContext.lockRootId,
+          $('manageBatchLabel'),
+          $('manageBatchFill'),
+          $('manageBatchProgress'),
+          function () {
+            refreshCurrentView();
+          }
+        );
+      });
+      $('bannerManageLockBtn').addEventListener('click', function () {
+        if (!state.lockContext || !state.lockContext.lockRootId) return;
+        openManageLockModal(state.lockContext.lockRootId, state.lockContext.lockRootName);
+      });
+      $('bannerLockNowBtn').addEventListener('click', function () {
+        if (!state.lockContext || !state.lockContext.lockRootId) return;
+        relockFolder(state.lockContext.lockRootId);
+      });
+
+      // Setup Folder Lock Form
+      $('folderLockSetupForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!state.setupLockTarget) return;
+        const pass = $('setupLockPassword').value;
+        const confirm = $('setupLockPasswordConfirm').value;
+        const encryptExisting = $('setupEncryptExistingCheck').checked;
+        const errEl = $('setupLockError');
+        errEl.classList.add('hidden');
+
+        if (pass.length < 4) {
+          errEl.textContent = 'กรุณาตั้งรหัสผ่านอย่างน้อย 4 ตัวอักษร';
+          errEl.classList.remove('hidden');
+          return;
+        }
+        if (pass !== confirm) {
+          errEl.textContent = 'รหัสผ่านทั้งสองช่องไม่ตรงกัน';
+          errEl.classList.remove('hidden');
+          return;
+        }
+
+        const targetFolder = state.setupLockTarget;
+        const submitBtn = $('setupLockSubmitBtn');
+        const cancelBtn = $('setupLockCancelBtn');
+        submitBtn.disabled = true;
+        cancelBtn.disabled = true;
+        state.vaultBusy = true;
+
+        const kdfSalt = VaultCrypto.randomSaltB64();
+        const dekRaw = VaultCrypto.generateDekRaw();
+        let dekKey = null;
+
+        VaultCrypto.importDek(dekRaw)
+          .then(function (imported) {
+            dekKey = imported;
+            return VaultCrypto.deriveKek(pass, kdfSalt);
+          })
+          .then(function (kek) {
+            return VaultCrypto.wrapDek(dekRaw, kek);
+          })
+          .then(function (wrapped) {
+            return callServer(
+              'setupFolderLock',
+              state.token,
+              targetFolder.id,
+              {
+                password: pass,
+                kdfSalt: kdfSalt,
+                dekIv: wrapped.dekIv,
+                wrappedDek: wrapped.wrappedDek
+              },
+              getFolderTokensMap()
+            );
+          })
+          .then(function (res) {
+            state.unlockedFolders[res.lockRootId] = {
+              folderToken: res.folderToken,
+              dekKey: dekKey,
+              dekRaw: dekRaw,
+              lockRootName: res.lockRootName
+            };
+
+            if (encryptExisting && res.plainFiles && res.plainFiles.length > 0) {
+              $('setupBatchProgress').classList.remove('hidden');
+              return encryptPlainFilesBatch(
+                res.plainFiles,
+                dekKey,
+                $('setupBatchLabel'),
+                $('setupBatchFill')
+              ).then(function (summary) {
+                showToast(
+                  'ล็อกโฟลเดอร์สำเร็จ (เข้ารหัสไฟล์ ' + summary.encrypted + ' ไฟล์' +
+                  (summary.skipped ? ', ข้าม ' + summary.skipped : '') +
+                  (summary.failed ? ', ล้มเหลว ' + summary.failed : '') + ')',
+                  'success'
+                );
+              });
+            } else {
+              showToast('เปิดใช้การล็อกและเข้ารหัสโฟลเดอร์เรียบร้อย', 'success');
+            }
+          })
+          .then(function () {
+            state.vaultBusy = false;
+            setModalOpen('folderLockSetupModal', false);
+            loadFolderTree();
+            loadFolder(targetFolder.id);
+          })
+          .catch(function (err) {
+            state.vaultBusy = false;
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          })
+          .then(function () {
+            submitBtn.disabled = false;
+            cancelBtn.disabled = false;
+          });
+      });
+
+      // Unlock Folder Form
+      $('folderUnlockForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!state.unlockTarget) return;
+        const pass = $('unlockFolderPassword').value;
+        const btn = $('unlockFolderSubmitBtn');
+        const errEl = $('unlockFolderError');
+        btn.disabled = true;
+        errEl.classList.add('hidden');
+
+        callServer('unlockFolder', state.token, state.unlockTarget.folderId, pass)
+          .then(function (res) {
+            if (!res.ok) {
+              errEl.textContent = res.message || 'รหัสผ่านโฟลเดอร์ไม่ถูกต้อง';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            return VaultCrypto.deriveKek(pass, res.kdfSalt)
+              .then(function (kek) {
+                return VaultCrypto.unwrapDek(res.wrappedDek, res.dekIv, kek);
+              })
+              .then(function (unwrapped) {
+                state.unlockedFolders[res.lockRootId] = {
+                  folderToken: res.folderToken,
+                  dekKey: unwrapped.dekKey,
+                  dekRaw: unwrapped.dekRaw,
+                  lockRootName: res.lockRootName
+                };
+                const cb = state.unlockTarget.afterUnlockCallback;
+                setModalOpen('folderUnlockModal', false);
+                showToast('ปลดล็อกโฟลเดอร์ ' + res.lockRootName + ' แล้ว', 'success');
+                if (typeof cb === 'function') cb();
+              });
+          })
+          .catch(function (err) {
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      // Manage Folder Lock: Change Password
+      $('manageChangePassBtn').addEventListener('click', function () {
+        const lockRootId = state.manageLockRootId;
+        const unlocked = state.unlockedFolders[lockRootId];
+        const errEl = $('manageLockError');
+        errEl.classList.add('hidden');
+
+        const curPass = $('manageCurrentPass').value;
+        const newPass = $('manageNewPass').value;
+        const confirmPass = $('manageNewPassConfirm').value;
+
+        if (!unlocked || !unlocked.dekRaw) {
+          errEl.textContent = 'กรุณาปลดล็อกโฟลเดอร์ก่อนเปลี่ยนรหัสผ่าน';
+          errEl.classList.remove('hidden');
+          return;
+        }
+        if (!curPass) {
+          errEl.textContent = 'กรุณากรอกรหัสผ่านเดิม';
+          errEl.classList.remove('hidden');
+          return;
+        }
+        if (newPass.length < 4) {
+          errEl.textContent = 'กรุณาตั้งรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร';
+          errEl.classList.remove('hidden');
+          return;
+        }
+        if (newPass !== confirmPass) {
+          errEl.textContent = 'รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน';
+          errEl.classList.remove('hidden');
+          return;
+        }
+
+        const btn = $('manageChangePassBtn');
+        btn.disabled = true;
+        const newKdfSalt = VaultCrypto.randomSaltB64();
+
+        VaultCrypto.deriveKek(newPass, newKdfSalt)
+          .then(function (newKek) {
+            return VaultCrypto.wrapDek(unlocked.dekRaw, newKek);
+          })
+          .then(function (wrapped) {
+            return callServer(
+              'changeFolderPassword',
+              state.token,
+              lockRootId,
+              {
+                currentPassword: curPass,
+                newPassword: newPass,
+                kdfSalt: newKdfSalt,
+                dekIv: wrapped.dekIv,
+                wrappedDek: wrapped.wrappedDek
+              },
+              getFolderTokensMap()
+            );
+          })
+          .then(function () {
+            $('manageCurrentPass').value = '';
+            $('manageNewPass').value = '';
+            $('manageNewPassConfirm').value = '';
+            showToast('เปลี่ยนรหัสผ่านโฟลเดอร์เรียบร้อยแล้ว', 'success');
+          })
+          .catch(function (err) {
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      // Manage Folder Lock: Encrypt Existing Plain Files
+      $('manageEncryptAllBtn').addEventListener('click', function () {
+        if (!state.manageLockRootId) return;
+        $('manageLockError').classList.add('hidden');
+        const btn = $('manageEncryptAllBtn');
+        btn.disabled = true;
+        runEncryptExistingInCurrentLock(
+          state.manageLockRootId,
+          $('manageBatchLabel'),
+          $('manageBatchFill'),
+          $('manageBatchProgress'),
+          function () {
+            btn.disabled = false;
+            refreshCurrentView();
+          }
+        );
+      });
+
+      // Manage Folder Lock: Decrypt All & Remove Lock Permanently
+      $('manageRemoveLockBtn').addEventListener('click', function () {
+        const lockRootId = state.manageLockRootId;
+        const unlocked = state.unlockedFolders[lockRootId];
+        const pass = $('manageRemovePass').value;
+        const errEl = $('manageLockError');
+        errEl.classList.add('hidden');
+
+        if (!unlocked || !unlocked.dekKey) {
+          errEl.textContent = 'กรุณาปลดล็อกโฟลเดอร์ก่อน';
+          errEl.classList.remove('hidden');
+          return;
+        }
+        if (!pass) {
+          errEl.textContent = 'กรุณากรอกรหัสผ่านโฟลเดอร์เพื่อยืนยัน';
+          errEl.classList.remove('hidden');
+          return;
+        }
+
+        const btn = $('manageRemoveLockBtn');
+        const closeBtn = $('manageLockCloseBtn');
+        btn.disabled = true;
+        closeBtn.disabled = true;
+        state.vaultBusy = true;
+
+        $('manageBatchProgress').classList.remove('hidden');
+        $('manageBatchLabel').textContent = 'กำลังตรวจสอบไฟล์เข้ารหัส...';
+        $('manageBatchFill').style.width = '10%';
+
+        // ยืนยันรหัสผ่านและสแกนไฟล์เข้ารหัสทั้งหมด
+        callServer('unlockFolder', state.token, lockRootId, pass)
+          .then(function (checkRes) {
+            if (!checkRes.ok) {
+              throw new Error(checkRes.message || 'รหัสผ่านโฟลเดอร์ไม่ถูกต้อง');
+            }
+            return callServer('listFolderFilesByEncryption', state.token, lockRootId, true, getFolderTokensMap());
+          })
+          .then(function (res) {
+            const encFiles = res.files || [];
+            if (encFiles.length === 0) {
+              return { decrypted: 0, failed: 0 };
+            }
+            return decryptAllFilesBatch(
+              encFiles,
+              unlocked.dekKey,
+              $('manageBatchLabel'),
+              $('manageBatchFill')
+            );
+          })
+          .then(function (summary) {
+            if (summary.failed > 0) {
+              throw new Error('ถอดรหัสไม่สำเร็จ ' + summary.failed + ' ไฟล์ จึงยังไม่ปลดล็อกถาวรเพื่อป้องกันข้อมูลสูญหาย');
+            }
+            $('manageBatchLabel').textContent = 'กำลังยกเลิกการล็อกโฟลเดอร์...';
+            return callServer('removeFolderLock', state.token, lockRootId, pass, getFolderTokensMap());
+          })
+          .then(function () {
+            delete state.unlockedFolders[lockRootId];
+            state.vaultBusy = false;
+            setModalOpen('folderLockManageModal', false);
+            showToast('ถอดรหัสไฟล์ทั้งหมดและปลดล็อกโฟลเดอร์ถาวรเรียบร้อยแล้ว', 'success');
+            loadFolderTree();
+            refreshCurrentView();
+          })
+          .catch(function (err) {
+            state.vaultBusy = false;
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          })
+          .then(function () {
+            btn.disabled = false;
+            closeBtn.disabled = false;
+          });
+      });
+
+      // Sidebar & Mobile
+      $('mobileMenuBtn').addEventListener('click', openMobileSidebar);
+      $('sidebarBackdrop').addEventListener('click', closeMobileSidebar);
+      $('navMyFiles').addEventListener('click', function () {
+        loadFolder(state.rootFolderId);
+      });
+      $('navTrash').addEventListener('click', loadTrash);
+
+      // Upload button
+      $('uploadBtn').addEventListener('click', function () {
+        if (state.mode === 'trash') return;
+        $('fileInput').click();
+      });
+      $('fileInput').addEventListener('change', function (e) {
+        handleFilesUpload(e.target.files);
+        e.target.value = '';
+      });
+      $('uploadPanelCloseBtn').addEventListener('click', function () {
+        if (!state.uploading) {
+          state.uploadQueue = [];
+        }
+        $('uploadPanel').classList.add('hidden');
+      });
+
+      // Topbar
+      $('searchInput').addEventListener('input', function () {
+        clearTimeout(state.searchTimer);
+        state.searchTimer = setTimeout(runSearch, 400);
+      });
+      $('searchClearBtn').addEventListener('click', function () {
+        $('searchInput').value = '';
+        $('typeFilterSelect').value = 'all';
+        runSearch();
+      });
+      $('typeFilterSelect').addEventListener('change', runSearch);
+      $('statusBannerBtn').addEventListener('click', function () {
+        $('searchInput').value = '';
+        $('typeFilterSelect').value = 'all';
+        loadFolder(state.currentFolderId || state.rootFolderId);
+      });
+
+      $('viewListBtn').addEventListener('click', function () { applyViewMode('list'); });
+      $('viewGridBtn').addEventListener('click', function () { applyViewMode('grid'); });
+      $('themeToggleBtn').addEventListener('click', function () {
+        const cur = document.documentElement.getAttribute('data-theme');
+        applyTheme(cur === 'dark' ? 'light' : 'dark');
+      });
+      $('lockBtn').addEventListener('click', function () {
+        callServer('lockSession', state.token).catch(function () {});
+        handleUnauthorized();
+      });
+      $('settingsBtn').addEventListener('click', openSettingsModal);
+
+      // Action bar
+      $('newFolderBtn').addEventListener('click', openNewFolderModal);
+      $('refreshBtn').addEventListener('click', function () {
+        refreshCurrentView();
+        loadFolderTree();
+        refreshStorage();
+      });
+
+      // Bulk bar
+      $('bulkClearBtn').addEventListener('click', function () {
+        clearSelection();
+        renderItems();
+      });
+      $('bulkMoveBtn').addEventListener('click', function () {
+        const items = getSelectedItemsArray();
+        if (items.length > 0) openMoveModal(items);
+      });
+      $('bulkTrashBtn').addEventListener('click', function () {
+        const items = getSelectedItemsArray();
+        if (items.length > 0) confirmTrash(items);
+      });
+      $('bulkRestoreBtn').addEventListener('click', function () {
+        const items = getSelectedItemsArray();
+        if (items.length > 0) restoreItems(items);
+      });
+
+      // New folder form
+      $('newFolderForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        const name = $('newFolderNameInput').value.trim();
+        if (!name) return;
+        const btn = $('newFolderSubmitBtn');
+        btn.disabled = true;
+        callServer('createFolder', state.token, state.currentFolderId || state.rootFolderId, name, getFolderTokensMap())
+          .then(function () {
+            setModalOpen('newFolderModal', false);
+            showToast('สร้างโฟลเดอร์สำเร็จ', 'success');
+            loadFolderTree();
+            return loadFolder(state.currentFolderId || state.rootFolderId);
+          })
+          .catch(function (err) {
+            showToast(err.message, 'error');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      // Rename form
+      $('renameForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!state.renameTarget) return;
+        const target = state.renameTarget;
+        const name = $('renameInput').value.trim();
+        if (!name) return;
+        const btn = $('renameSubmitBtn');
+        btn.disabled = true;
+
+        let renamePromise;
+        if (!target.isFolder && target.isEncrypted) {
+          const lockId = target.lockRootId || (state.lockContext && state.lockContext.lockRootId);
+          const dekKey = getUnlockedKeyFor(lockId);
+          if (!dekKey) {
+            renamePromise = Promise.reject(new Error('กรุณาปลดล็อกโฟลเดอร์ก่อนเปลี่ยนชื่อไฟล์นี้'));
+          } else {
+            const newMeta = {
+              name: name,
+              mimeType: target.mimeType || 'application/octet-stream',
+              size: target.size || 0
+            };
+            renamePromise = VaultCrypto.encryptMeta(newMeta, dekKey).then(function (encMeta) {
+              return callServer('renameItem', state.token, target.id, false, name, getFolderTokensMap(), encMeta);
+            });
+          }
+        } else {
+          renamePromise = callServer('renameItem', state.token, target.id, Boolean(target.isFolder), name, getFolderTokensMap());
+        }
+
+        renamePromise
+          .then(function () {
+            setModalOpen('renameModal', false);
+            showToast('เปลี่ยนชื่อสำเร็จ', 'success');
+            loadFolderTree();
+            return refreshCurrentView();
+          })
+          .catch(function (err) {
+            showToast(err.message, 'error');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      // Move confirm
+      $('moveConfirmBtn').addEventListener('click', function () {
+        if (!state.moveSelectedDestId || state.moveItemsTarget.length === 0) return;
+        const btn = $('moveConfirmBtn');
+        btn.disabled = true;
+        performMoveItems(state.moveItemsTarget, state.moveSelectedDestId).then(function () {
+          setModalOpen('moveModal', false);
+          btn.disabled = false;
+        });
+      });
+
+      // Preview download
+      $('previewDownloadBtn').addEventListener('click', function () {
+        if (state.previewItem) {
+          downloadFile(state.previewItem);
+        }
+      });
+
+      // Confirm modal
+      $('confirmOkBtn').addEventListener('click', function () {
+        const cb = state.confirmCallback;
+        state.confirmCallback = null;
+        setModalOpen('confirmModal', false);
+        if (typeof cb === 'function') cb();
+      });
+
+      // Settings: เปลี่ยนรหัสผ่านเข้าเว็บแอป
+      $('saveSecurityBtn').addEventListener('click', function () {
+        const curPass = $('settingsCurrentPass').value;
+        const newPass = $('settingsNewPass').value;
+        const confirmPass = $('settingsNewPassConfirm').value;
+
+        if (!curPass) {
+          showToast('กรุณากรอกรหัสผ่านเดิม', 'error');
+          return;
+        }
+        if (newPass.length < 4) {
+          showToast('กรุณาตั้งรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร', 'error');
+          return;
+        }
+        if (newPass !== confirmPass) {
+          showToast('รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน', 'error');
+          return;
+        }
+
+        const payload = {
+          enabled: true,
+          currentPassword: curPass,
+          newPassword: newPass
+        };
+        const btn = $('saveSecurityBtn');
+        btn.disabled = true;
+        callServer('updateSecuritySettings', state.token, payload)
+          .then(function (res) {
+            state.passwordEnabled = true;
+            state.token = res.token || '';
+            $('settingsCurrentPass').value = '';
+            $('settingsNewPass').value = '';
+            $('settingsNewPassConfirm').value = '';
+            showToast('เปลี่ยนรหัสผ่านเข้าเว็บแอปเรียบร้อย', 'success');
+          })
+          .catch(function (err) {
+            showToast(err.message, 'error');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      $('saveRootFolderBtn').addEventListener('click', function () {
+        const val = $('settingsRootFolderInput').value.trim();
+        if (!val) {
+          showToast('กรุณากรอกรหัสหรือลิงก์โฟลเดอร์', 'error');
+          return;
+        }
+        const btn = $('saveRootFolderBtn');
+        btn.disabled = true;
+        callServer('updateRootFolder', state.token, val)
+          .then(function (res) {
+            state.rootFolderId = res.rootFolderId;
+            state.rootFolderName = res.rootFolderName;
+            state.unlockedFolders = {};
+            $('sidebarRootName').textContent = res.rootFolderName;
+            $('settingsRootFolderInput').value = '';
+            $('settingsCurrentRootText').textContent = 'โฟลเดอร์ปัจจุบัน: ' + res.rootFolderName + ' (' + res.rootFolderId + ')';
+            showToast('เปลี่ยนโฟลเดอร์หลักเรียบร้อย', 'success');
+            loadFolderTree();
+            return loadFolder(res.rootFolderId);
+          })
+          .catch(function (err) {
+            showToast(err.message, 'error');
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+
+      // External file drag-and-drop overlay
+      const mainArea = $('mainArea');
+      mainArea.addEventListener('dragenter', function (e) {
+        if (!hasExternalFiles(e) || state.mode === 'trash') return;
+        e.preventDefault();
+        state.dragDepth++;
+        $('dropzoneOverlay').classList.remove('hidden');
+      });
+      mainArea.addEventListener('dragover', function (e) {
+        if (!hasExternalFiles(e) || state.mode === 'trash') return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      });
+      mainArea.addEventListener('dragleave', function (e) {
+        if (!hasExternalFiles(e)) return;
+        state.dragDepth = Math.max(0, state.dragDepth - 1);
+        if (state.dragDepth === 0) {
+          $('dropzoneOverlay').classList.add('hidden');
+        }
+      });
+      mainArea.addEventListener('drop', function (e) {
+        if (!hasExternalFiles(e)) return;
+        e.preventDefault();
+        state.dragDepth = 0;
+        $('dropzoneOverlay').classList.add('hidden');
+        if (state.mode === 'trash') return;
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          handleFilesUpload(e.dataTransfer.files);
+        }
+      });
+    }
+
+    function bootstrapApp() {
+      callServer('getAppStatus', state.token)
+        .then(function (status) {
+          state.passwordEnabled = true;
+          if (status.needsSetup) {
+            showSetupPassScreen();
+            return;
+          }
+          if (!status.authenticated) {
+            showLockScreen();
+            return;
+          }
+          state.userEmail = status.userEmail || '';
+          state.rootFolderId = status.rootFolderId || '';
+          state.rootFolderName = status.rootFolderName || 'ที่เก็บไฟล์ส่วนตัว';
+          $('sidebarRootName').textContent = state.rootFolderName;
+          $('userEmailText').textContent = state.userEmail ? 'บัญชี: ' + state.userEmail : '';
+          updateStorageUI(status.storage);
+          showAppShell();
+          loadFolder(state.rootFolderId);
+          loadFolderTree();
+        })
+        .catch(function (err) {
+          $('bootScreen').innerHTML =
+            '<div class="lock-card">' +
+            '<h1 style="color: var(--danger);">เชื่อมต่อไม่สำเร็จ</h1>' +
+            '<p>' + escapeHtml(err.message) + '</p>' +
+            '<button type="button" class="btn btn-primary" onclick="location.reload()">ลองใหม่อีกครั้ง</button>' +
+            '</div>';
+        });
+    }
+
+    // เริ่มทำงาน (ล้าง token เก่าที่อาจค้างใน sessionStorage เสมอ)
+    try {
+      sessionStorage.removeItem(STORAGE_KEY_TOKEN);
+    } catch (e) {}
+    applyTheme(localStorage.getItem(STORAGE_KEY_THEME) || 'light');
+    applyViewMode(state.viewMode);
+    bindEvents();
+    bootstrapApp();
+  })();

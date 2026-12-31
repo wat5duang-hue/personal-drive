@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="th" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ที่เก็บไฟล์ส่วนตัว</title>
+    <meta name="theme-color" content="#2563eb" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@300;400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!-- หน้าจอโหลดเริ่มต้น -->
+    <div id="bootScreen" class="lock-screen">
+      <div class="lock-card">
+        <div class="spinner" style="margin: 0 auto 14px;"></div>
+        <div style="font-weight: 600;">กำลังเชื่อมต่อ Google Drive...</div>
+        <div style="font-size: 12.5px; color: var(--text-muted); margin-top: 4px;">กรุณารอสักครู่</div>
+      </div>
+    </div>
+
+    <!-- หน้าจอตั้งรหัสผ่านครั้งแรก -->
+    <div id="setupPassScreen" class="lock-screen hidden">
+      <div class="lock-card">
+        <div class="brand-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          </svg>
+        </div>
+        <h1>ตั้งรหัสผ่านเข้าใช้งานครั้งแรก</h1>
+        <p>ตั้งรหัสผ่านส่วนตัวเพื่อป้องกันการเข้าถึงพื้นที่เก็บไฟล์ของคุณ (ระบบจะถามรหัสนี้ทุกครั้งเมื่อเปิดหรือรีเฟรชหน้าเว็บ)</p>
+        <form id="setupPassForm" class="lock-form">
+          <div class="form-field">
+            <label for="setupPassInput" class="form-label">รหัสผ่านใหม่ (อย่างน้อย 4 ตัวอักษร)</label>
+            <input
+              type="password"
+              id="setupPassInput"
+              class="form-input"
+              placeholder="ตั้งรหัสผ่าน..."
+              autocomplete="new-password"
+              required
+            />
+          </div>
+          <div class="form-field">
+            <label for="setupPassConfirmInput" class="form-label">ยืนยันรหัสผ่านอีกครั้ง</label>
+            <input
+              type="password"
+              id="setupPassConfirmInput"
+              class="form-input"
+              placeholder="กรอกรหัสผ่านซ้ำ..."
+              autocomplete="new-password"
+              required
+            />
+            <div id="setupPassError" class="form-error hidden"></div>
+          </div>
+          <button type="submit" id="setupPassSubmitBtn" class="btn btn-primary" style="width: 100%; padding: 10px;">
+            ตั้งรหัสผ่านและเข้าใช้งาน
+          </button>
+        </form>
+      </div>
+    </div>
+
+    <!-- หน้าจอล็อกด้วยรหัสผ่านส่วนตัว -->
+    <div id="lockScreen" class="lock-screen hidden">
+      <div class="lock-card">
+        <div class="brand-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </div>
+        <h1>ที่เก็บไฟล์ส่วนตัว</h1>
+        <p>กรุณากรอกรหัสผ่านส่วนตัวเพื่อเข้าใช้งานพื้นที่เก็บไฟล์ของคุณ</p>
+        <form id="lockForm" class="lock-form">
+          <div class="form-field">
+            <label for="lockPasswordInput" class="form-label">รหัสผ่านส่วนตัว</label>
+            <input
+              type="password"
+              id="lockPasswordInput"
+              class="form-input"
+              placeholder="กรอกรหัสผ่าน..."
+              autocomplete="current-password"
+              required
+            />
+            <div id="lockError" class="form-error hidden"></div>
+          </div>
+          <button type="submit" id="lockSubmitBtn" class="btn btn-primary" style="width: 100%; padding: 10px;">
+            ปลดล็อกเข้าใช้งาน
+          </button>
+        </form>
+      </div>
+    </div>
+
+    <!-- โครงสร้างหลักของแอป -->
+    <div id="appShell" class="app-shell hidden">
+      <div id="sidebarBackdrop" class="sidebar-backdrop"></div>
+
+      <!-- แถบด้านซ้าย -->
+      <aside id="sidebar" class="sidebar">
+        <div class="brand">
+          <div class="brand-icon">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">ที่เก็บไฟล์ส่วนตัว</span>
+            <span id="sidebarRootName" class="brand-subtitle">Google Drive</span>
+          </div>
+        </div>
+
+        <button id="uploadBtn" type="button" class="btn-upload-primary">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span>อัปโหลดไฟล์</span>
+        </button>
+        <input id="fileInput" type="file" multiple class="hidden" />
+
+        <nav class="sidebar-nav">
+          <button id="navMyFiles" type="button" class="nav-item active">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span>ไฟล์ทั้งหมด</span>
+          </button>
+          <button id="navTrash" type="button" class="nav-item">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+            <span>ถังขยะ</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-section-label">โฟลเดอร์ด่วน</div>
+        <div id="quickTree" class="quick-tree"></div>
+
+        <div class="storage-card">
+          <div class="storage-header">
+            <span>พื้นที่ใช้งาน</span>
+            <span id="storagePercent">0%</span>
+          </div>
+          <div class="storage-bar">
+            <div id="storageBarFill" class="storage-bar-fill"></div>
+          </div>
+          <div id="storageText" class="storage-meta">กำลังตรวจสอบ...</div>
+          <div id="userEmailText" class="storage-user"></div>
+        </div>
+      </aside>
+
+      <!-- พื้นที่ทำงานหลัก -->
+      <main id="mainArea" class="main-area">
+        <!-- แถบด้านบน -->
+        <header class="topbar">
+          <button id="mobileMenuBtn" type="button" class="icon-btn mobile-menu-btn" title="เมนู">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
+
+          <div class="search-group">
+            <div class="search-box">
+              <span class="search-icon">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+              </span>
+              <input
+                id="searchInput"
+                type="text"
+                class="search-input"
+                placeholder="ค้นหาชื่อไฟล์หรือโฟลเดอร์..."
+              />
+              <button id="searchClearBtn" type="button" class="search-clear-btn hidden" title="ล้างคำค้นหา">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18"></line>
+                  <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+              </button>
+            </div>
+            <select id="typeFilterSelect" class="filter-select" title="กรองประเภทไฟล์">
+              <option value="all">ทุกประเภท</option>
+              <option value="folder">โฟลเดอร์</option>
+              <option value="image">รูปภาพ</option>
+              <option value="pdf">เอกสาร PDF</option>
+              <option value="doc">เอกสารและข้อความ</option>
+              <option value="video">วิดีโอ</option>
+              <option value="audio">เสียง</option>
+              <option value="other">อื่น ๆ</option>
+            </select>
+          </div>
+
+          <div class="topbar-actions">
+            <div class="view-toggle" role="group" aria-label="สลับมุมมอง">
+              <button id="viewListBtn" type="button" class="icon-btn active" title="มุมมองตาราง">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="8" y1="6" x2="21" y2="6"></line>
+                  <line x1="8" y1="12" x2="21" y2="12"></line>
+                  <line x1="8" y1="18" x2="21" y2="18"></line>
+                  <line x1="3" y1="6" x2="3.01" y2="6"></line>
+                  <line x1="3" y1="12" x2="3.01" y2="12"></line>
+                  <line x1="3" y1="18" x2="3.01" y2="18"></line>
+                </svg>
+              </button>
+              <button id="viewGridBtn" type="button" class="icon-btn" title="มุมมองการ์ด">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7"></rect>
+                  <rect x="14" y="3" width="7" height="7"></rect>
+                  <rect x="14" y="14" width="7" height="7"></rect>
+                  <rect x="3" y="14" width="7" height="7"></rect>
+                </svg>
+              </button>
+            </div>
+
+            <button id="themeToggleBtn" type="button" class="icon-btn" title="สลับโหมดมืด/สว่าง">
+              <svg id="themeIconSun" class="hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="5"></circle>
+                <line x1="12" y1="1" x2="12" y2="3"></line>
+                <line x1="12" y1="21" x2="12" y2="23"></line>
+                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+                <line x1="1" y1="12" x2="3" y2="12"></line>
+                <line x1="21" y1="12" x2="23" y2="12"></line>
+                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+              </svg>
+              <svg id="themeIconMoon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+              </svg>
+            </button>
+
+            <button id="lockBtn" type="button" class="icon-btn hidden" title="ล็อกหน้าจอ">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+            </button>
+
+            <button id="settingsBtn" type="button" class="icon-btn" title="ตั้งค่า">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- แถบเครื่องมือและ Breadcrumbs -->
+        <div class="action-bar">
+          <div id="breadcrumbs" class="breadcrumbs"></div>
+          <div class="toolbar-btns">
+            <button id="newFolderBtn" type="button" class="btn btn-sm">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                <line x1="12" y1="11" x2="12" y2="17"></line>
+                <line x1="9" y1="14" x2="15" y2="14"></line>
+              </svg>
+              <span>โฟลเดอร์ใหม่</span>
+            </button>
+            <button id="refreshBtn" type="button" class="btn btn-sm" title="รีเฟรชรายการ">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <polyline points="1 20 1 14 7 14"></polyline>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+              </svg>
+              <span>รีเฟรช</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- แถบจัดการหลายรายการ -->
+        <div id="bulkBar" class="bulk-bar hidden">
+          <div class="bulk-info">
+            <span id="bulkCountText">เลือกแล้ว 0 รายการ</span>
+          </div>
+          <div class="bulk-actions">
+            <button id="bulkMoveBtn" type="button" class="btn btn-sm">ย้าย</button>
+            <button id="bulkRestoreBtn" type="button" class="btn btn-sm btn-primary hidden">กู้คืน</button>
+            <button id="bulkTrashBtn" type="button" class="btn btn-sm btn-danger">ย้ายไปถังขยะ</button>
+            <button id="bulkClearBtn" type="button" class="btn btn-sm">ยกเลิกการเลือก</button>
+          </div>
+        </div>
+
+        <!-- พื้นที่รายการไฟล์ -->
+        <div id="contentScroll" class="content-scroll">
+          <div id="lockContextBanner" class="lock-banner hidden">
+            <div class="lock-banner-info">
+              <span class="file-badge badge-folder-unlocked" style="width: 34px; height: 34px;">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 9.9-1"></path>
+                </svg>
+              </span>
+              <div>
+                <div id="lockBannerTitle" class="lock-banner-title">โฟลเดอร์เข้ารหัส AES-256</div>
+                <div class="lock-banner-sub">ไฟล์ใหม่ที่อัปโหลดที่นี่จะถูกเข้ารหัสก่อนส่งขึ้น Google Drive (สูงสุด 15 MB ต่อไฟล์)</div>
+              </div>
+            </div>
+            <div class="lock-banner-actions">
+              <button id="bannerEncryptPlainBtn" type="button" class="btn btn-sm">เข้ารหัสไฟล์เดิม</button>
+              <button id="bannerManageLockBtn" type="button" class="btn btn-sm">จัดการการล็อก</button>
+              <button id="bannerLockNowBtn" type="button" class="btn btn-sm btn-primary">ล็อกโฟลเดอร์ทันที</button>
+            </div>
+          </div>
+
+          <div id="statusBanner" class="status-banner hidden">
+            <span id="statusBannerText"></span>
+            <button id="statusBannerBtn" type="button" class="btn btn-sm">ล้างการค้นหา</button>
+          </div>
+          <div id="fileContainer"></div>
+        </div>
+
+        <!-- Overlay ลากวางไฟล์เพื่ออัปโหลด -->
+        <div id="dropzoneOverlay" class="dropzone-overlay hidden">
+          <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <h2>ปล่อยไฟล์ที่นี่เพื่ออัปโหลด</h2>
+          <div>รองรับหลายไฟล์พร้อมกัน (สูงสุด 25 MB ต่อไฟล์)</div>
+        </div>
+      </main>
+    </div>
+
+    <!-- แผงแสดงคิวอัปโหลด -->
+    <div id="uploadPanel" class="upload-panel hidden">
+      <div class="upload-panel-header">
+        <span id="uploadPanelTitle">กำลังอัปโหลด...</span>
+        <button id="uploadPanelCloseBtn" type="button" class="icon-btn" style="width: 26px; height: 26px;" title="ปิด">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div id="uploadPanelBody" class="upload-panel-body"></div>
+    </div>
+
+    <!-- Modal: สร้างโฟลเดอร์ใหม่ -->
+    <div id="newFolderModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">สร้างโฟลเดอร์ใหม่</h3>
+          <button type="button" class="icon-btn" data-close-modal="newFolderModal">✕</button>
+        </div>
+        <form id="newFolderForm">
+          <div class="modal-body">
+            <div class="form-field">
+              <label for="newFolderNameInput" class="form-label">ชื่อโฟลเดอร์</label>
+              <input
+                type="text"
+                id="newFolderNameInput"
+                class="form-input"
+                placeholder="เช่น เอกสารส่วนตัว, รูปภาพทริป"
+                maxlength="200"
+                required
+              />
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" data-close-modal="newFolderModal">ยกเลิก</button>
+            <button type="submit" id="newFolderSubmitBtn" class="btn btn-primary">สร้างโฟลเดอร์</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: เปลี่ยนชื่อ -->
+    <div id="renameModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">เปลี่ยนชื่อรายการ</h3>
+          <button type="button" class="icon-btn" data-close-modal="renameModal">✕</button>
+        </div>
+        <form id="renameForm">
+          <div class="modal-body">
+            <div class="form-field">
+              <label for="renameInput" class="form-label">ชื่อใหม่</label>
+              <input
+                type="text"
+                id="renameInput"
+                class="form-input"
+                maxlength="200"
+                required
+              />
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" data-close-modal="renameModal">ยกเลิก</button>
+            <button type="submit" id="renameSubmitBtn" class="btn btn-primary">บันทึก</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: ย้ายรายการ -->
+    <div id="moveModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">ย้ายไปยังโฟลเดอร์...</h3>
+          <button type="button" class="icon-btn" data-close-modal="moveModal">✕</button>
+        </div>
+        <div class="modal-body">
+          <div id="moveSummaryText" class="form-hint" style="margin-bottom: 10px;"></div>
+          <div id="moveTreeBox" class="move-tree-box"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close-modal="moveModal">ยกเลิก</button>
+          <button type="button" id="moveConfirmBtn" class="btn btn-primary">ย้ายมาที่นี่</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: ดูตัวอย่างไฟล์ -->
+    <div id="previewModal" class="modal-backdrop hidden">
+      <div class="modal-card modal-lg">
+        <div class="modal-header">
+          <h3 id="previewTitle" class="modal-title">ตัวอย่างไฟล์</h3>
+          <button type="button" class="icon-btn" data-close-modal="previewModal">✕</button>
+        </div>
+        <div id="previewBody" class="modal-body preview-body"></div>
+        <div class="modal-footer">
+          <span id="previewMeta" class="form-hint" style="margin-right: auto;"></span>
+          <a id="previewDriveLink" href="#" target="_blank" rel="noopener" class="btn btn-sm">เปิดใน Google Drive</a>
+          <button id="previewDownloadBtn" type="button" class="btn btn-sm btn-primary">ดาวน์โหลด</button>
+          <button type="button" class="btn btn-sm" data-close-modal="previewModal">ปิด</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: ตั้งค่า -->
+    <div id="settingsModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">ตั้งค่าระบบ</h3>
+          <button type="button" class="icon-btn" data-close-modal="settingsModal">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="settings-section">
+            <h4 class="settings-heading">เปลี่ยนรหัสผ่านเข้าเว็บแอป</h4>
+            <div class="form-hint" style="margin-bottom: 12px;">
+              ระบบเปิดบังคับกรอกรหัสผ่านทุกครั้งเมื่อเปิดหรือรีเฟรชหน้าเว็บ (ไม่สามารถปิดได้เพื่อความปลอดภัยสูงสุด)
+            </div>
+            <div class="form-field">
+              <label for="settingsCurrentPass" class="form-label">รหัสผ่านเดิม</label>
+              <input type="password" id="settingsCurrentPass" class="form-input" placeholder="กรอกรหัสผ่านเดิม" autocomplete="current-password" />
+            </div>
+            <div class="form-field">
+              <label for="settingsNewPass" class="form-label">รหัสผ่านใหม่ (อย่างน้อย 4 ตัวอักษร)</label>
+              <input type="password" id="settingsNewPass" class="form-input" placeholder="ตั้งรหัสผ่านใหม่..." autocomplete="new-password" />
+            </div>
+            <div class="form-field">
+              <label for="settingsNewPassConfirm" class="form-label">ยืนยันรหัสผ่านใหม่</label>
+              <input type="password" id="settingsNewPassConfirm" class="form-input" placeholder="กรอกรหัสผ่านใหม่อีกครั้ง..." autocomplete="new-password" />
+            </div>
+            <button id="saveSecurityBtn" type="button" class="btn btn-primary btn-sm">เปลี่ยนรหัสผ่านเข้าเว็บแอป</button>
+          </div>
+
+          <div class="settings-section">
+            <h4 class="settings-heading">โฟลเดอร์หลักบน Google Drive</h4>
+            <div class="form-field">
+              <label for="settingsRootFolderInput" class="form-label">รหัสโฟลเดอร์ (Folder ID) หรือลิงก์โฟลเดอร์</label>
+              <input
+                type="text"
+                id="settingsRootFolderInput"
+                class="form-input"
+                placeholder="https://drive.google.com/drive/folders/..."
+              />
+              <div id="settingsCurrentRootText" class="form-hint"></div>
+            </div>
+            <button id="saveRootFolderBtn" type="button" class="btn btn-sm">เปลี่ยนโฟลเดอร์หลัก</button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close-modal="settingsModal">ปิดหน้าต่าง</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: ตั้งค่าล็อกและเข้ารหัสโฟลเดอร์ -->
+    <div id="folderLockSetupModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">ล็อกและเข้ารหัสโฟลเดอร์</h3>
+          <button type="button" class="icon-btn" data-close-modal="folderLockSetupModal">✕</button>
+        </div>
+        <form id="folderLockSetupForm">
+          <div class="modal-body">
+            <div class="warning-box">
+              <strong>คำเตือนสำคัญ:</strong> ไฟล์ในโฟลเดอร์นี้จะถูกเข้ารหัสจริงด้วย <strong>AES-256-GCM</strong> บนเบราว์เซอร์ของคุณก่อนส่งขึ้น Google Drive ต่อให้เปิดใน drive.google.com ก็จะอ่านไม่ได้ และ <strong>หากลืมรหัสผ่านจะไม่สามารถกู้คืนไฟล์ได้</strong>
+            </div>
+            <div id="setupLockFolderName" style="font-weight: 600; margin-bottom: 12px;"></div>
+            <div class="form-field">
+              <label for="setupLockPassword" class="form-label">รหัสผ่านโฟลเดอร์ (อย่างน้อย 4 ตัวอักษร)</label>
+              <input type="password" id="setupLockPassword" class="form-input" placeholder="ตั้งรหัสผ่าน..." required />
+            </div>
+            <div class="form-field">
+              <label for="setupLockPasswordConfirm" class="form-label">ยืนยันรหัสผ่านอีกครั้ง</label>
+              <input type="password" id="setupLockPasswordConfirm" class="form-input" placeholder="กรอกรหัสผ่านซ้ำ..." required />
+            </div>
+            <div class="switch-row" style="margin-bottom: 6px;">
+              <div>
+                <div style="font-weight: 600;">เข้ารหัสไฟล์เดิมในโฟลเดอร์นี้ทันที</div>
+                <div class="form-hint">รองรับไฟล์ขนาดไม่เกิน 15 MB (ไฟล์เดิมจะถูกย้ายลงถังขยะ Google Drive)</div>
+              </div>
+              <input type="checkbox" id="setupEncryptExistingCheck" checked />
+            </div>
+            <div id="setupLockError" class="form-error hidden" style="margin-top: 8px;"></div>
+            <div id="setupBatchProgress" class="batch-progress-box hidden">
+              <div id="setupBatchLabel" class="batch-progress-label">กำลังเตรียมการ...</div>
+              <div class="progress-track"><div id="setupBatchFill" class="progress-fill"></div></div>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" id="setupLockCancelBtn" data-close-modal="folderLockSetupModal">ยกเลิก</button>
+            <button type="submit" id="setupLockSubmitBtn" class="btn btn-primary">เปิดใช้การล็อกและเข้ารหัส</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: ปลดล็อกโฟลเดอร์ -->
+    <div id="folderUnlockModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">โฟลเดอร์นี้ถูกล็อกเข้ารหัส</h3>
+          <button type="button" class="icon-btn" data-close-modal="folderUnlockModal">✕</button>
+        </div>
+        <form id="folderUnlockForm">
+          <div class="modal-body">
+            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 14px;">
+              <span class="file-badge badge-folder-locked">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+              </span>
+              <div>
+                <div id="unlockFolderTitle" style="font-weight: 700;">โฟลเดอร์ส่วนตัว</div>
+                <div class="form-hint">กรุณากรอกรหัสผ่านเพื่อถอดรหัสและเปิดดูไฟล์</div>
+              </div>
+            </div>
+            <div class="form-field">
+              <label for="unlockFolderPassword" class="form-label">รหัสผ่านโฟลเดอร์</label>
+              <input type="password" id="unlockFolderPassword" class="form-input" placeholder="กรอกรหัสผ่าน..." required />
+              <div id="unlockFolderError" class="form-error hidden"></div>
+            </div>
+            <div class="form-hint">เมื่อรีเฟรชหน้าเว็บหรือปิดแท็บ โฟลเดอร์จะล็อกกลับอัตโนมัติเพื่อความปลอดภัย</div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" data-close-modal="folderUnlockModal">ยกเลิก</button>
+            <button type="submit" id="unlockFolderSubmitBtn" class="btn btn-primary">ปลดล็อกเปิดโฟลเดอร์</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: จัดการโฟลเดอร์ที่ล็อกเข้ารหัส -->
+    <div id="folderLockManageModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">จัดการการล็อกโฟลเดอร์</h3>
+          <button type="button" class="icon-btn" data-close-modal="folderLockManageModal">✕</button>
+        </div>
+        <div class="modal-body">
+          <div id="manageLockFolderLabel" style="font-weight: 700; margin-bottom: 14px;"></div>
+
+          <div class="settings-section">
+            <h4 class="settings-heading">1. เปลี่ยนรหัสผ่านโฟลเดอร์</h4>
+            <div class="form-field">
+              <label for="manageCurrentPass" class="form-label">รหัสผ่านเดิม</label>
+              <input type="password" id="manageCurrentPass" class="form-input" placeholder="กรอกรหัสผ่านเดิม" />
+            </div>
+            <div class="form-field">
+              <label for="manageNewPass" class="form-label">รหัสผ่านใหม่ (อย่างน้อย 4 ตัวอักษร)</label>
+              <input type="password" id="manageNewPass" class="form-input" placeholder="กรอกรหัสผ่านใหม่" />
+            </div>
+            <div class="form-field">
+              <label for="manageNewPassConfirm" class="form-label">ยืนยันรหัสผ่านใหม่</label>
+              <input type="password" id="manageNewPassConfirm" class="form-input" placeholder="กรอกรหัสผ่านใหม่อีกครั้ง" />
+            </div>
+            <button id="manageChangePassBtn" type="button" class="btn btn-primary btn-sm">บันทึกรหัสผ่านใหม่</button>
+          </div>
+
+          <div class="settings-section">
+            <h4 class="settings-heading">2. เข้ารหัสไฟล์เดิมที่ยังไม่เข้ารหัส</h4>
+            <div class="form-hint" style="margin-bottom: 10px;">
+              สแกนหาไฟล์ปกติที่ยังไม่ได้เข้ารหัสภายในโฟลเดอร์นี้และโฟลเดอร์ย่อย (สูงสุด 15 MB ต่อไฟล์) เพื่อเข้ารหัสเป็น AES-256 ทั้งหมด
+            </div>
+            <button id="manageEncryptAllBtn" type="button" class="btn btn-sm">สแกนและเข้ารหัสไฟล์เดิมทั้งหมด</button>
+          </div>
+
+          <div class="settings-section">
+            <h4 class="settings-heading" style="color: var(--danger);">3. ปลดล็อกโฟลเดอร์ถาวร</h4>
+            <div class="form-hint" style="margin-bottom: 10px;">
+              ระบบจะถอดรหัสไฟล์ทั้งหมดในโฟลเดอร์นี้กลับเป็นไฟล์ปกติบน Google Drive อัตโนมัติ แล้วยกเลิกการล็อกโฟลเดอร์
+            </div>
+            <div class="form-field">
+              <label for="manageRemovePass" class="form-label">กรอกรหัสผ่านโฟลเดอร์เพื่อยืนยัน</label>
+              <input type="password" id="manageRemovePass" class="form-input" placeholder="รหัสผ่านโฟลเดอร์ปัจจุบัน" />
+            </div>
+            <button id="manageRemoveLockBtn" type="button" class="btn btn-danger btn-sm">ถอดรหัสไฟล์ทั้งหมดและปลดล็อกถาวร</button>
+          </div>
+
+          <div id="manageLockError" class="form-error hidden" style="margin-top: 8px;"></div>
+          <div id="manageBatchProgress" class="batch-progress-box hidden">
+            <div id="manageBatchLabel" class="batch-progress-label">กำลังดำเนินการ...</div>
+            <div class="progress-track"><div id="manageBatchFill" class="progress-fill"></div></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" id="manageLockCloseBtn" data-close-modal="folderLockManageModal">ปิดหน้าต่าง</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: ยืนยันการลบ -->
+    <div id="confirmModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="confirmTitle" class="modal-title">ยืนยันการดำเนินการ</h3>
+          <button type="button" class="icon-btn" data-close-modal="confirmModal">✕</button>
+        </div>
+        <div class="modal-body">
+          <p id="confirmMessage" style="margin: 0; color: var(--text-secondary);"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close-modal="confirmModal">ยกเลิก</button>
+          <button type="button" id="confirmOkBtn" class="btn btn-danger">ยืนยัน</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toastContainer" class="toast-container"></div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
