@@ -1302,7 +1302,7 @@
       if (!fileIds || fileIds.length === 0) return;
       state.thumbLoadSeq++;
       const seq = state.thumbLoadSeq;
-      const batchSize = 12;
+      const batchSize = 6;
       const batches = [];
       for (let i = 0; i < fileIds.length; i += batchSize) {
         batches.push(fileIds.slice(i, i + batchSize));
@@ -1355,11 +1355,22 @@
             const map = (res && res.thumbnails) || {};
             batch.forEach(function (id) {
               const dataUrl = map[id] || '';
-              state.thumbCache[id] = dataUrl;
-              applyThumbToDom(id, dataUrl);
+              if (dataUrl) {
+                state.thumbCache[id] = dataUrl;
+                applyThumbToDom(id, dataUrl);
+              } else {
+                state.thumbCache[id] = '';
+              }
             });
           })
-          .catch(function () {})
+          .catch(function () {
+            if (seq !== state.thumbLoadSeq) return;
+            batch.forEach(function (id) {
+              if (!state.thumbCache[id]) {
+                delete state.thumbCache[id];
+              }
+            });
+          })
           .then(function () {
             nextBatch(idx + 1);
           });
@@ -3093,6 +3104,9 @@
       // Action bar
       $('newFolderBtn').addEventListener('click', openNewFolderModal);
       $('refreshBtn').addEventListener('click', function () {
+        Object.keys(state.thumbCache).forEach(function (k) {
+          if (!state.thumbCache[k]) delete state.thumbCache[k];
+        });
         refreshCurrentView();
         loadFolderTree();
         refreshStorage();
