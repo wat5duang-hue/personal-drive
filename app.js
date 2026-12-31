@@ -24,7 +24,7 @@
       currentFolderId: '',
       breadcrumbs: [],
       mode: 'files', // 'files' | 'search' | 'trash'
-      viewMode: localStorage.getItem(STORAGE_KEY_VIEW) || 'list',
+      viewMode: localStorage.getItem(STORAGE_KEY_VIEW) || (window.innerWidth <= 768 ? 'grid' : 'list'),
       items: [],
       selectedMap: {},
       folderTree: null,
@@ -44,6 +44,7 @@
       imgRotate: 0,
       touchStartX: null,
       thumbCache: {},
+      thumbLoadSeq: 0,
       confirmCallback: null,
       uploadQueue: [],
       uploading: false,
@@ -1160,6 +1161,7 @@
       container.appendChild(wrap);
 
       const tbody = $('fileTableBody');
+      const pendingThumbIds = [];
       state.items.forEach(function (item) {
         const icon = getFileIconInfo(item);
         const isSelected = Boolean(state.selectedMap[item.id]);
@@ -1171,12 +1173,33 @@
         const dateText = formatDate(state.mode === 'trash' ? item.deletedAt : item.updatedAt);
         const subText = state.mode === 'search' && item.parentName ? item.parentName : '';
         const pillHtml = buildStatusPillHtml(item);
+        const mime = inferMimeType(item.mimeType, item.name).toLowerCase();
+        const isMedia = !item.isFolder && !item.isEncrypted && (mime.indexOf('image/') === 0 || mime.indexOf('video/') === 0);
+        const isVideo = isMedia && mime.indexOf('video/') === 0;
+        const cachedThumb = isMedia ? state.thumbCache[item.id] : '';
+
+        let iconHtml;
+        if (isMedia && cachedThumb) {
+          iconHtml =
+            '<span class="list-thumb-wrap" data-list-thumb-slot="' + escapeHtml(item.id) + '" data-is-video="' + (isVideo ? '1' : '0') + '">' +
+            '<img class="list-thumb-img" src="' + cachedThumb + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
+            (isVideo ? '<span class="list-play-badge"><svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '') +
+            '</span>';
+        } else {
+          if (isMedia && state.thumbCache[item.id] === undefined) {
+            pendingThumbIds.push(item.id);
+          }
+          iconHtml =
+            '<span class="file-badge ' + icon.cls + '"' +
+            (isMedia ? ' data-list-thumb-slot="' + escapeHtml(item.id) + '" data-is-video="' + (isVideo ? '1' : '0') + '"' : '') +
+            '>' + icon.svg + '</span>';
+        }
 
         tr.innerHTML =
           '<td class="cell-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(item.id) + '" ' + (isSelected ? 'checked' : '') + ' /></td>' +
           '<td>' +
           '<button type="button" class="item-name-btn" data-open-id="' + escapeHtml(item.id) + '">' +
-          '<span class="file-badge ' + icon.cls + '">' + icon.svg + '</span>' +
+          iconHtml +
           '<span class="item-name-meta">' +
           '<span class="item-name-line">' +
           '<span class="item-name-text" title="' + escapeHtml(item.name) + '">' + escapeHtml(item.name) + '</span>' +
@@ -1193,6 +1216,10 @@
         wireItemEvents(tr, item);
         tbody.appendChild(tr);
       });
+
+      if (pendingThumbIds.length > 0 && state.mode !== 'trash') {
+        loadThumbnailsQueue(pendingThumbIds);
+      }
 
       const selectAll = $('selectAllCheckbox');
       if (selectAll) {
@@ -1266,44 +1293,78 @@
       container.appendChild(grid);
 
       if (pendingThumbIds.length > 0 && state.mode !== 'trash') {
-        loadThumbnailsForGrid(pendingThumbIds.slice(0, 12));
+        loadThumbnailsQueue(pendingThumbIds);
       }
     }
 
-    function loadThumbnailsForGrid(fileIds) {
+    function loadThumbnailsQueue(fileIds) {
       if (!fileIds || fileIds.length === 0) return;
+      state.thumbLoadSeq++;
+      const seq = state.thumbLoadSeq;
+      const batchSize = 12;
+      const batches = [];
+      for (let i = 0; i < fileIds.length; i += batchSize) {
+        batches.push(fileIds.slice(i, i + batchSize));
+      }
+
       fileIds.forEach(function (id) {
         if (state.thumbCache[id] === undefined) state.thumbCache[id] = null;
       });
-      callServer('getThumbnailsBatch', state.token, fileIds, getFolderTokensMap())
-        .then(function (res) {
-          const map = (res && res.thumbnails) || {};
-          fileIds.forEach(function (id) {
-            const dataUrl = map[id] || '';
-            state.thumbCache[id] = dataUrl;
-            if (!dataUrl) return;
-            const slot = document.querySelector('[data-thumb-slot="' + id + '"]');
-            if (!slot || !slot.classList.contains('file-card-top')) return;
-            const chk = slot.querySelector('[data-check-id]');
-            const isChecked = chk ? chk.checked : false;
-            const isVideo = slot.getAttribute('data-is-video') === '1';
-            const cardEl = slot.closest('.file-card');
-            const item = state.items.find(function (it) { return it.id === id; });
-            if (!item || !cardEl) return;
 
-            slot.className = 'file-card-thumb-wrap';
-            slot.innerHTML =
-              '<span class="file-card-thumb-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(id) + '" ' + (isChecked ? 'checked' : '') + ' /></span>' +
-              '<img class="file-card-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
-              (isVideo ? '<span class="file-card-play-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
-            const newChk = slot.querySelector('[data-check-id]');
-            if (newChk) {
-              newChk.addEventListener('click', function (e) { e.stopPropagation(); });
-              newChk.addEventListener('change', function () { toggleSelectItem(item, newChk.checked); });
-            }
+      function applyThumbToDom(id, dataUrl) {
+        if (!dataUrl) return;
+        const item = state.items.find(function (it) { return it.id === id; });
+        if (!item) return;
+
+        // อัปเดตมุมมองการ์ด (Grid)
+        const slot = document.querySelector('[data-thumb-slot="' + id + '"]');
+        if (slot && slot.classList.contains('file-card-top')) {
+          const chk = slot.querySelector('[data-check-id]');
+          const isChecked = chk ? chk.checked : false;
+          const isVideo = slot.getAttribute('data-is-video') === '1';
+          slot.className = 'file-card-thumb-wrap';
+          slot.innerHTML =
+            '<span class="file-card-thumb-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(id) + '" ' + (isChecked ? 'checked' : '') + ' /></span>' +
+            '<img class="file-card-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
+            (isVideo ? '<span class="file-card-play-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
+          const newChk = slot.querySelector('[data-check-id]');
+          if (newChk) {
+            newChk.addEventListener('click', function (e) { e.stopPropagation(); });
+            newChk.addEventListener('change', function () { toggleSelectItem(item, newChk.checked); });
+          }
+        }
+
+        // อัปเดตมุมมองตาราง (List)
+        const listSlot = document.querySelector('[data-list-thumb-slot="' + id + '"]');
+        if (listSlot && !listSlot.classList.contains('list-thumb-wrap')) {
+          const isListVideo = listSlot.getAttribute('data-is-video') === '1';
+          listSlot.className = 'list-thumb-wrap';
+          listSlot.innerHTML =
+            '<img class="list-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
+            (isListVideo ? '<span class="list-play-badge"><svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
+        }
+      }
+
+      function nextBatch(idx) {
+        if (seq !== state.thumbLoadSeq || idx >= batches.length) return;
+        const batch = batches[idx];
+        callServer('getThumbnailsBatch', state.token, batch, getFolderTokensMap())
+          .then(function (res) {
+            if (seq !== state.thumbLoadSeq) return;
+            const map = (res && res.thumbnails) || {};
+            batch.forEach(function (id) {
+              const dataUrl = map[id] || '';
+              state.thumbCache[id] = dataUrl;
+              applyThumbToDom(id, dataUrl);
+            });
+          })
+          .catch(function () {})
+          .then(function () {
+            nextBatch(idx + 1);
           });
-        })
-        .catch(function () {});
+      }
+
+      nextBatch(0);
     }
 
     function handleOpenItem(item) {

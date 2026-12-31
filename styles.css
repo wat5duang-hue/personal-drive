@@ -939,12 +939,13 @@
     background: var(--bg-surface);
     border: 1px solid var(--border-color);
     border-radius: var(--radius-md);
-    padding: 14px;
+    padding: 10px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     position: relative;
     cursor: pointer;
+    overflow: hidden;
     box-shadow: var(--shadow-sm);
     transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.1s ease;
   }
@@ -979,14 +980,14 @@
 
   .file-card-name {
     font-weight: 600;
-    font-size: 13.5px;
+    font-size: 13px;
     color: var(--text-primary);
     overflow: hidden;
     display: -webkit-box;
-    -webkit-line-clamp: 2;
+    -webkit-line-clamp: 1;
     -webkit-box-orient: vertical;
     word-break: break-word;
-    min-height: 2.8em;
+    min-height: 1.45em;
   }
 
   .file-card-meta {
@@ -1377,25 +1378,69 @@
     cursor: not-allowed;
   }
 
-  /* Grid Thumbnails */
+  /* Grid & List Thumbnails (แสดงรูปเต็มใบไม่โดนตัด) */
   .file-card-thumb-wrap {
     position: relative;
     width: 100%;
-    height: 118px;
+    height: 180px;
     border-radius: 10px;
     overflow: hidden;
     background: var(--bg-surface-muted);
+    border: 1px solid var(--border-color);
     display: flex;
     align-items: center;
     justify-content: center;
-    margin-bottom: 2px;
+  }
+
+  [data-theme='dark'] .file-card-thumb-wrap {
+    background: #0b1120;
   }
 
   .file-card-thumb-img {
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
     display: block;
+  }
+
+  .list-thumb-wrap {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--bg-surface-muted);
+    border: 1px solid var(--border-color);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  [data-theme='dark'] .list-thumb-wrap {
+    background: #0b1120;
+  }
+
+  .list-thumb-img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  .list-play-badge {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: rgba(15, 23, 42, 0.8);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
   }
 
   .file-card-play-badge {
@@ -1637,27 +1682,152 @@
     }
 
     .topbar {
-      padding: 0 12px;
+      height: auto;
+      min-height: 54px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
       gap: 8px;
     }
 
+    .topbar-actions {
+      margin-left: auto;
+      gap: 2px;
+    }
+
+    .topbar-actions .icon-btn {
+      width: 34px;
+      height: 34px;
+    }
+
     .search-group {
+      order: 3;
+      flex: 1 0 100%;
+      max-width: 100%;
       min-width: 0;
     }
 
+    .search-input {
+      height: 38px;
+      font-size: 13.5px;
+    }
+
     .filter-select {
-      max-width: 108px;
+      height: 38px;
+      max-width: 112px;
       font-size: 12.5px;
       padding: 0 6px;
     }
 
-    .modal-card.modal-lg {
-      height: 92vh;
-      max-height: 92vh;
+    .action-bar {
+      padding: 8px 10px;
+      gap: 8px;
+    }
+
+    .breadcrumbs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      max-width: 100%;
+      padding-bottom: 2px;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .crumb-btn {
+      flex-shrink: 0;
+      padding: 4px 8px;
+      font-size: 13px;
+    }
+
+    .content-scroll {
+      padding: 10px 10px 84px;
+    }
+
+    .file-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .file-card {
+      padding: 8px;
+      gap: 6px;
+    }
+
+    .file-card-thumb-wrap {
+      height: auto;
+      aspect-ratio: 1 / 1;
+    }
+
+    .file-card-name {
+      font-size: 12.5px;
+      min-height: 1.4em;
+    }
+
+    .file-card-meta {
+      font-size: 11px;
+    }
+
+    .file-card-actions {
+      justify-content: space-between;
+      padding-top: 6px;
+    }
+
+    .file-card-actions .icon-btn {
+      width: 28px;
+      height: 28px;
+    }
+
+    .file-table th.col-check,
+    .file-table td.cell-check {
+      width: 34px;
+      padding: 8px 4px;
+    }
+
+    .file-table td {
+      padding: 8px 6px;
+    }
+
+    .file-table th.col-size,
+    .file-table td.col-size {
+      display: none;
+    }
+
+    .file-table th.col-actions {
+      width: 112px;
+    }
+
+    .file-table [data-action='preview'] {
+      display: none;
+    }
+
+    #previewModal.modal-backdrop {
+      padding: 0;
+    }
+
+    #previewModal .modal-card.modal-lg {
+      width: 100vw;
+      max-width: 100vw;
+      height: 100dvh;
+      max-height: 100dvh;
+      border-radius: 0;
+      border: none;
+    }
+
+    #previewModal .modal-header {
+      padding: 10px 12px;
+    }
+
+    #previewModal .modal-footer {
+      padding: 10px 12px;
+      gap: 6px;
+    }
+
+    #previewMeta {
+      flex-basis: 100%;
+      margin-right: 0 !important;
+      font-size: 11.5px;
     }
 
     .preview-body {
-      padding: 8px;
+      padding: 6px;
     }
 
     .preview-nav-btn {
@@ -1668,21 +1838,4 @@
 
     .preview-nav-prev { left: 6px; }
     .preview-nav-next { right: 6px; }
-
-    .action-bar {
-      padding: 10px 12px;
-    }
-
-    .content-scroll {
-      padding: 12px 12px 84px;
-    }
-
-    .file-table th.col-size,
-    .file-table td.col-size {
-      display: none;
-    }
-
-    .file-table th.col-actions {
-      width: 128px;
-    }
   }
