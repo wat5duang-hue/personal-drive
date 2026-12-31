@@ -4,11 +4,18 @@
     const STORAGE_KEY_TOKEN = 'pdrive_session_token';
     const STORAGE_KEY_THEME = 'pdrive_theme';
     const STORAGE_KEY_VIEW = 'pdrive_view_mode';
+    const STORAGE_KEY_BG_UPLOAD = 'pdrive_bg_upload';
+    const IS_GAS_IFRAME = false;
     const INTERNAL_DRAG_MIME = 'application/x-personal-drive-item';
     const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MB ต่อชิ้น (พหุคูณของ 256 KB ตาม Google Drive API v3)
     const MAX_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024 * 1024; // 5 TB (ตามลิมิตจริงของ Google Drive)
     const MAX_FALLBACK_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB (fallback ผ่าน Apps Script)
-    const CHUNK_MAX_RETRIES = 3;
+    const CHUNK_MAX_RETRIES = 5;
+    const BG_FETCH_MAX_BATCH_FILES = 10;
+    const BG_FETCH_MAX_BATCH_BYTES = 200 * 1024 * 1024; // 200 MB ต่อ 1 กลุ่ม Background Fetch
+    const BG_DB_NAME = 'pdrive_bg_uploads_v1';
+    const BG_STORE_NAME = 'jobs';
+    const BG_META_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
     const MAX_UPLOAD_BYTES = MAX_DIRECT_UPLOAD_BYTES;
     const MAX_VAULT_FILE_BYTES = MAX_FALLBACK_UPLOAD_BYTES;
     const PBKDF2_ITERATIONS = 150000;
@@ -49,6 +56,13 @@
       pendingUploadBatch: null,
       uploadQueue: [],
       uploading: false,
+      // สถานะ Service Worker & อัปโหลดพื้นหลัง (ไม่เก็บ token หรือรหัสผ่านใน IndexedDB)
+      swReg: null,
+      bgUploadEnabled: localStorage.getItem(STORAGE_KEY_BG_UPLOAD) !== '0',
+      bgActiveMap: {},
+      bgAttachedIds: {},
+      wakeLock: null,
+      bgSyncRunning: false,
       // สถานะการล็อกรายโฟลเดอร์ (เก็บคีย์และ token ใน RAM เท่านั้น ไม่บันทึกลง storage)
       unlockedFolders: {}, // lockRootId -> { folderToken, dekKey, dekRaw, lockRootName }
       lockContext: { isInsideLocked: false, lockRootId: '', lockRootName: '' },
@@ -1752,6 +1766,197 @@
         });
     }
 
+    // ================= Background Upload Store (IndexedDB) & SW =================
+
+    const BgUploadStore = {
+      open: function () {
+        return new Promise(function (resolve, reject) {
+          try {
+            if (typeof indexedDB === 'undefined') {
+              reject(new Error('IndexedDB unavailable'));
+              return;
+            }
+            const req = indexedDB.open(BG_DB_NAME, 1);
+            req.onupgradeneeded = function (event) {
+              const db = event.target.result;
+              if (!db.objectStoreNames.contains(BG_STORE_NAME)) {
+                db.createObjectStore(BG_STORE_NAME, { keyPath: 'id' });
+              }
+            };
+            req.onsuccess = function () { resolve(req.result); };
+            req.onerror = function () { reject(req.error || new Error('IndexedDB open failed')); };
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+      put: function (record) {
+        return BgUploadStore.open().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            const tx = db.transaction(BG_STORE_NAME, 'readwrite');
+            const req = tx.objectStore(BG_STORE_NAME).put(record);
+            req.onsuccess = function () { resolve(record); };
+            req.onerror = function () { reject(req.error); };
+            tx.oncomplete = function () { db.close(); };
+          });
+        }).catch(function () { return null; });
+      },
+      get: function (id) {
+        return BgUploadStore.open().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            const tx = db.transaction(BG_STORE_NAME, 'readonly');
+            const req = tx.objectStore(BG_STORE_NAME).get(id);
+            req.onsuccess = function () { resolve(req.result || null); };
+            req.onerror = function () { reject(req.error); };
+            tx.oncomplete = function () { db.close(); };
+          });
+        }).catch(function () { return null; });
+      },
+      getAll: function () {
+        return BgUploadStore.open().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            const tx = db.transaction(BG_STORE_NAME, 'readonly');
+            const req = tx.objectStore(BG_STORE_NAME).getAll();
+            req.onsuccess = function () { resolve(Array.isArray(req.result) ? req.result : []); };
+            req.onerror = function () { reject(req.error); };
+            tx.oncomplete = function () { db.close(); };
+          });
+        }).catch(function () { return []; });
+      },
+      remove: function (id) {
+        return BgUploadStore.open().then(function (db) {
+          return new Promise(function (resolve, reject) {
+            const tx = db.transaction(BG_STORE_NAME, 'readwrite');
+            const req = tx.objectStore(BG_STORE_NAME).delete(id);
+            req.onsuccess = function () { resolve(true); };
+            req.onerror = function () { reject(req.error); };
+            tx.oncomplete = function () { db.close(); };
+          });
+        }).catch(function () { return false; });
+      }
+    };
+
+    function isBackgroundFetchSupported() {
+      return !IS_GAS_IFRAME && Boolean(state.swReg && 'backgroundFetch' in state.swReg);
+    }
+
+    function isBackgroundFetchEnabled() {
+      return isBackgroundFetchSupported() && state.bgUploadEnabled;
+    }
+
+    function updateBgUploadSettingsUI() {
+      const toggle = $('settingsBgUploadToggle');
+      const statusEl = $('settingsBgUploadStatus');
+      const notifyBtn = $('requestNotifyBtn');
+      if (!toggle || !statusEl || !notifyBtn) return;
+
+      toggle.checked = state.bgUploadEnabled;
+
+      if (IS_GAS_IFRAME) {
+        toggle.disabled = true;
+        statusEl.textContent = 'หน้าต่าง Apps Script ไม่รองรับอัปโหลดพื้นหลัง กรุณาใช้งานผ่านลิงก์ GitHub Pages (ระบบจะใช้โหมดแบ่งส่งทีละ 16 MB แทน)';
+      } else if (!('serviceWorker' in navigator) || !window.isSecureContext) {
+        toggle.disabled = true;
+        statusEl.textContent = 'เบราว์เซอร์นี้ไม่รองรับ Service Worker ระบบจะใช้โหมดแบ่งส่งทีละ 16 MB และหยุดรอ/ต่อจุดเดิมอัตโนมัติ';
+      } else if (!isBackgroundFetchSupported()) {
+        toggle.disabled = false;
+        statusEl.textContent = 'เบราว์เซอร์นี้ไม่รองรับ Background Fetch (เช่น Safari/iOS) ระบบจะใช้โหมดแบ่งส่งทีละ 16 MB พร้อม Screen Wake Lock และต่อจุดเดิมอัตโนมัติเมื่อกลับมาเปิดหน้าจอ';
+      } else if (state.bgUploadEnabled) {
+        toggle.disabled = false;
+        statusEl.textContent = 'พร้อมใช้งาน: รองรับการอัปโหลดพื้นหลัง ปิดหน้าจอหรือสลับแอปได้เลย (แนะนำ "เพิ่มลงในหน้าจอหลัก" บน Android เพื่อความเสถียรสูงสุด)';
+      } else {
+        toggle.disabled = false;
+        statusEl.textContent = 'ปิดโหมดอัปโหลดพื้นหลังอยู่ (จะใช้โหมดแบ่งส่งทีละ 16 MB และหยุดรอ/ต่อจุดเดิมแทน)';
+      }
+
+      if (typeof Notification === 'undefined') {
+        notifyBtn.disabled = true;
+        notifyBtn.textContent = 'เบราว์เซอร์นี้ไม่รองรับการแจ้งเตือน';
+      } else if (Notification.permission === 'granted') {
+        notifyBtn.disabled = true;
+        notifyBtn.textContent = 'อนุญาตการแจ้งเตือนแล้ว';
+      } else if (Notification.permission === 'denied') {
+        notifyBtn.disabled = true;
+        notifyBtn.textContent = 'การแจ้งเตือนถูกปิดในตั้งค่าเบราว์เซอร์';
+      } else {
+        notifyBtn.disabled = false;
+        notifyBtn.textContent = 'อนุญาตแจ้งเตือนสถานะอัปโหลด';
+      }
+    }
+
+    function registerServiceWorker() {
+      if (IS_GAS_IFRAME || !('serviceWorker' in navigator) || !window.isSecureContext) {
+        return;
+      }
+      navigator.serviceWorker.register('./sw.js', { scope: './' })
+        .then(function () {
+          return navigator.serviceWorker.ready;
+        })
+        .then(function (reg) {
+          state.swReg = reg;
+          updateBgUploadSettingsUI();
+          if (state.token) {
+            syncBackgroundUploads();
+          }
+        })
+        .catch(function () {});
+
+      navigator.serviceWorker.addEventListener('message', function (event) {
+        const data = event && event.data;
+        if (!data || data.type !== 'BG_UPLOAD_EVENT') return;
+        if (state.token) {
+          syncBackgroundUploads();
+          if (state.mode === 'files') {
+            loadFolder(state.currentFolderId || state.rootFolderId);
+          }
+          refreshStorage();
+        }
+      });
+    }
+
+    function acquireWakeLock() {
+      if (state.wakeLock || !('wakeLock' in navigator) || !navigator.wakeLock || document.hidden) return;
+      navigator.wakeLock.request('screen')
+        .then(function (sentinel) {
+          state.wakeLock = sentinel;
+          sentinel.addEventListener('release', function () {
+            if (state.wakeLock === sentinel) {
+              state.wakeLock = null;
+            }
+          });
+        })
+        .catch(function () {});
+    }
+
+    function releaseWakeLock() {
+      if (!state.wakeLock) return;
+      const sentinel = state.wakeLock;
+      state.wakeLock = null;
+      try {
+        sentinel.release().catch(function () {});
+      } catch (err) {}
+    }
+
+    function waitUntilVisibleAndOnline() {
+      if (!document.hidden && navigator.onLine !== false) {
+        return Promise.resolve();
+      }
+      return new Promise(function (resolve) {
+        let done = false;
+        function check() {
+          if (done) return;
+          if (!document.hidden && navigator.onLine !== false) {
+            done = true;
+            document.removeEventListener('visibilitychange', check);
+            window.removeEventListener('online', check);
+            resolve();
+          }
+        }
+        document.addEventListener('visibilitychange', check);
+        window.addEventListener('online', check);
+      });
+    }
+
     // ================= Upload Queue =================
 
     function handleFilesUpload(fileList) {
@@ -1817,6 +2022,7 @@
       const seen = {};
       const existing = existingNames || {};
       let skippedCount = 0;
+      const pendingJobs = [];
 
       files.forEach(function (file) {
         const key = String(file.name || '').trim().toLowerCase();
@@ -1839,7 +2045,7 @@
         }
 
         const tooBig = file.size > MAX_DIRECT_UPLOAD_BYTES;
-        state.uploadQueue.push({
+        const job = {
           id: 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
           file: file,
           name: file.name,
@@ -1848,7 +2054,11 @@
           status: tooBig ? 'error' : 'pending',
           progress: tooBig ? 100 : 0,
           message: tooBig ? 'ไฟล์ใหญ่เกินขีดจำกัด' : 'รอคิว'
-        });
+        };
+        state.uploadQueue.push(job);
+        if (!tooBig) {
+          pendingJobs.push(job);
+        }
       });
 
       if (skippedCount > 0) {
@@ -1856,16 +2066,506 @@
       }
 
       renderUploadPanel();
+      if (pendingJobs.length > 0 && isBackgroundFetchEnabled()) {
+        const bgCandidates = pendingJobs.filter(function (j) { return j.file && j.file.size > 0; });
+        const zeroByteJobs = pendingJobs.filter(function (j) { return !j.file || j.file.size === 0; });
+        if (bgCandidates.length > 0) {
+          startBackgroundUploadJobs(bgCandidates);
+        }
+        if (zeroByteJobs.length > 0 && !state.uploading) {
+          processUploadQueue();
+        }
+        return;
+      }
       if (!state.uploading) {
         processUploadQueue();
       }
     }
 
+    function finalizeReplaceDuplicatesSafe(fileIds) {
+      if (!Array.isArray(fileIds) || fileIds.length === 0 || !state.token) {
+        return Promise.resolve();
+      }
+      return callServer('finalizeReplaceDuplicates', state.token, fileIds, getFolderTokensMap())
+        .catch(function () {});
+    }
+
+    function attachBgFetchListeners(bgFetch, meta, entries) {
+      const batchId = bgFetch.id;
+      state.bgActiveMap[batchId] = bgFetch;
+      if (state.bgAttachedIds[batchId]) {
+        return;
+      }
+      state.bgAttachedIds[batchId] = true;
+
+      function getBatchJobs() {
+        return state.uploadQueue.filter(function (j) { return j.bgFetchId === batchId; });
+      }
+
+      function handleBgProgress() {
+        const total = bgFetch.uploadTotal || (meta && meta.totalSize) || 0;
+        const uploaded = bgFetch.uploaded || 0;
+        const pct = total > 0 ? Math.min(99, Math.max(1, Math.round((uploaded / total) * 100))) : 1;
+        const jobs = getBatchJobs();
+        jobs.forEach(function (j) {
+          if (j.status === 'bg_running') {
+            j.progress = pct;
+            j.message =
+              pct + '% • ' + formatBytes(uploaded) + ' / ' + formatBytes(total) + ' (พื้นหลัง)';
+          }
+        });
+        renderUploadPanel();
+      }
+
+      function handleBgFinish() {
+        const result = bgFetch.result;
+        if (!result) return;
+
+        delete state.bgActiveMap[batchId];
+        delete state.bgAttachedIds[batchId];
+        const jobs = getBatchJobs();
+
+        if (result === 'success') {
+          jobs.forEach(function (j) {
+            j.status = 'done';
+            j.progress = 100;
+            j.message = 'สำเร็จ (พื้นหลัง)';
+          });
+          const replaceIds = (meta && Array.isArray(meta.pendingReplaceFileIds)) ? meta.pendingReplaceFileIds : [];
+          finalizeReplaceDuplicatesSafe(replaceIds)
+            .then(function () {
+              return BgUploadStore.remove(batchId);
+            })
+            .then(function () {
+              renderUploadPanel();
+              if (state.mode === 'files' && state.token) {
+                loadFolder(state.currentFolderId || state.rootFolderId);
+              }
+              if (state.token) refreshStorage();
+            });
+          return;
+        }
+
+        // กรณีล้มเหลวหรือถูกยกเลิก
+        const reason = bgFetch.failureReason || '';
+        if (reason === 'cancelled-from-ui') {
+          jobs.forEach(function (j) {
+            j.status = 'error';
+            j.progress = 100;
+            j.message = 'ยกเลิกแล้ว';
+          });
+          BgUploadStore.remove(batchId);
+          renderUploadPanel();
+          return;
+        }
+
+        // หากยังมี File อยู่ใน RAM ให้ตรวจสอบไฟล์ที่สำเร็จแล้ว และส่งเฉพาะไฟล์ที่พลาดกลับไปแบ่งส่งทีละ 16 MB อัตโนมัติ
+        if (Array.isArray(entries) && entries.length > 0 && typeof bgFetch.matchAll === 'function') {
+          bgFetch.matchAll()
+            .then(function (records) {
+              const okByUrl = {};
+              if (Array.isArray(records)) {
+                return Promise.all(records.map(function (rec) {
+                  return Promise.resolve(rec.responseReady)
+                    .then(function (res) {
+                      if (res && res.ok && rec.request && rec.request.url) {
+                        okByUrl[rec.request.url] = true;
+                      }
+                    })
+                    .catch(function () {});
+                })).then(function () { return okByUrl; });
+              }
+              return okByUrl;
+            })
+            .catch(function () { return {}; })
+            .then(function (okByUrl) {
+              let fallbackCount = 0;
+              const doneReplaceIds = [];
+              entries.forEach(function (entry) {
+                if (okByUrl[entry.uploadUrl]) {
+                  entry.job.status = 'done';
+                  entry.job.progress = 100;
+                  entry.job.message = 'สำเร็จ (พื้นหลัง)';
+                  if (Array.isArray(entry.replaceFileIds)) {
+                    entry.replaceFileIds.forEach(function (rid) { doneReplaceIds.push(rid); });
+                  }
+                } else {
+                  entry.job.status = 'pending';
+                  entry.job.bgFetchId = '';
+                  entry.job.progress = 0;
+                  entry.job.message = 'สลับเป็นโหมดแบ่งส่ง...';
+                  fallbackCount++;
+                }
+              });
+              return finalizeReplaceDuplicatesSafe(doneReplaceIds)
+                .then(function () { return BgUploadStore.remove(batchId); })
+                .then(function () {
+                  renderUploadPanel();
+                  if (fallbackCount > 0) {
+                    showToast('โหมดพื้นหลังขัดข้อง กำลังอัปโหลดต่อด้วยโหมดแบ่งส่งทีละ 16 MB (' + fallbackCount + ' ไฟล์)', 'error');
+                    if (!state.uploading) processUploadQueue();
+                  }
+                });
+            });
+          return;
+        }
+
+        // ไม่มี File ใน RAM (เช่น เพิ่งเปิดหน้าเว็บกลับมาใหม่)
+        jobs.forEach(function (j) {
+          j.status = 'error';
+          j.progress = 100;
+          j.message = 'อัปโหลดพื้นหลังไม่สำเร็จ กรุณาลองใหม่';
+        });
+        BgUploadStore.remove(batchId);
+        renderUploadPanel();
+      }
+
+      bgFetch.addEventListener('progress', function () {
+        if (bgFetch.result) {
+          handleBgFinish();
+        } else {
+          handleBgProgress();
+        }
+      });
+
+      if (bgFetch.result) {
+        handleBgFinish();
+      } else {
+        handleBgProgress();
+      }
+    }
+
+    function startBackgroundUploadJobs(jobs) {
+      if (!Array.isArray(jobs) || jobs.length === 0) return;
+
+      // แยกกลุ่มตามโฟลเดอร์ปลายทางและ conflictMode (ปกติจะเหมือนกันทั้งชุด)
+      const groups = {};
+      jobs.forEach(function (job) {
+        job.status = 'preparing';
+        job.progress = 1;
+        job.message = 'กำลังเตรียมส่งขึ้นพื้นหลัง...';
+        const gKey = (job.targetFolderId || '') + '||' + (job.conflictMode || 'skip');
+        if (!groups[gKey]) {
+          groups[gKey] = {
+            targetFolderId: job.targetFolderId,
+            conflictMode: job.conflictMode || 'skip',
+            jobs: []
+          };
+        }
+        groups[gKey].jobs.push(job);
+      });
+      renderUploadPanel();
+
+      let announcedBg = false;
+      let fallbackToastShown = false;
+
+      function announceBgStarted() {
+        if (announcedBg) return;
+        announcedBg = true;
+        showToast('เริ่มอัปโหลดพื้นหลังแล้ว ปิดหน้าจอหรือสลับแอปได้เลย', 'success');
+      }
+
+      function revertJobsToForeground(targetJobs, notifyMsg) {
+        if (!targetJobs || targetJobs.length === 0) return;
+        targetJobs.forEach(function (j) {
+          j.status = 'pending';
+          j.bgFetchId = '';
+          j.progress = 0;
+          j.message = 'รอคิว (แบ่งส่ง)';
+        });
+        renderUploadPanel();
+        if (notifyMsg && !fallbackToastShown) {
+          fallbackToastShown = true;
+          showToast(notifyMsg, 'error');
+        }
+        if (!state.uploading) {
+          processUploadQueue();
+        }
+      }
+
+      function launchBgBatch(batchEntries, targetFolderId) {
+        const batchId = 'bg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        const totalSize = batchEntries.reduce(function (sum, e) { return sum + (e.job.file.size || 0); }, 0);
+        const fileNames = batchEntries.map(function (e) { return e.finalName || e.job.name; });
+        const pendingReplaceFileIds = [];
+        batchEntries.forEach(function (e) {
+          if (Array.isArray(e.replaceFileIds)) {
+            e.replaceFileIds.forEach(function (rid) { pendingReplaceFileIds.push(rid); });
+          }
+        });
+
+        const requests = batchEntries.map(function (entry) {
+          return new Request(entry.uploadUrl, {
+            method: 'PUT',
+            mode: 'cors',
+            credentials: 'omit',
+            headers: {
+              'Content-Type': entry.mimeType
+            },
+            body: entry.job.file
+          });
+        });
+
+        const title = batchEntries.length === 1
+          ? 'กำลังสำรอง ' + fileNames[0]
+          : 'กำลังสำรองข้อมูล ' + batchEntries.length + ' ไฟล์';
+        const now = Date.now();
+        const meta = {
+          id: batchId,
+          title: title,
+          fileNames: fileNames,
+          totalSize: totalSize,
+          targetFolderId: targetFolderId,
+          pendingReplaceFileIds: pendingReplaceFileIds,
+          status: 'running',
+          failureReason: '',
+          createdAt: now,
+          updatedAt: now
+        };
+
+        return BgUploadStore.put(meta)
+          .then(function () {
+            // ห้ามระบุ downloadTotal เพื่อไม่ให้เบราว์เซอร์ตัดงานเมื่อ response size เกิน
+            return state.swReg.backgroundFetch.fetch(batchId, requests, {
+              title: title,
+              icons: [{ src: './icon-192.png', sizes: '192x192', type: 'image/png' }]
+            });
+          })
+          .then(function (bgFetch) {
+            batchEntries.forEach(function (entry) {
+              entry.job.status = 'bg_running';
+              entry.job.bgFetchId = batchId;
+              entry.job.progress = 1;
+              entry.job.message = 'กำลังอัปโหลดพื้นหลัง (ปิดจอได้)';
+            });
+            attachBgFetchListeners(bgFetch, meta, batchEntries);
+            renderUploadPanel();
+            announceBgStarted();
+          })
+          .catch(function (err) {
+            BgUploadStore.remove(batchId);
+            const fallbackJobs = batchEntries.map(function (e) { return e.job; });
+            const reason = (err && err.name === 'QuotaExceededError')
+              ? 'พื้นที่จัดเก็บเบราว์เซอร์ไม่พอสำหรับโหมดพื้นหลัง สลับเป็นแบ่งส่งทีละ 16 MB อัตโนมัติ'
+              : 'เริ่มอัปโหลดพื้นหลังไม่ได้ สลับเป็นโหมดแบ่งส่งทีละ 16 MB อัตโนมัติ';
+            revertJobsToForeground(fallbackJobs, reason);
+          });
+      }
+
+      Object.keys(groups).forEach(function (gKey) {
+        const group = groups[gKey];
+        const slices = [];
+        for (let i = 0; i < group.jobs.length; i += 20) {
+          slices.push(group.jobs.slice(i, i + 20));
+        }
+
+        slices.reduce(function (chain, sliceJobs) {
+          return chain.then(function () {
+            const payloadItems = sliceJobs.map(function (job, idx) {
+              return {
+                index: idx,
+                name: job.name,
+                mimeType: inferMimeType(job.file.type, job.name),
+                size: job.file.size
+              };
+            });
+
+            return callServer(
+              'createResumableUploadUrlsBatch',
+              state.token,
+              group.targetFolderId,
+              payloadItems,
+              window.location.origin,
+              getFolderTokensMap(),
+              group.conflictMode
+            )
+              .then(function (res) {
+                const results = (res && Array.isArray(res.results)) ? res.results : [];
+                const resultMap = {};
+                results.forEach(function (r) {
+                  if (r && r.index !== undefined) resultMap[r.index] = r;
+                });
+
+                const readyEntries = [];
+                const fallbackJobs = [];
+
+                sliceJobs.forEach(function (job, idx) {
+                  const r = resultMap[idx];
+                  if (r && r.skipped) {
+                    job.status = 'skipped';
+                    job.progress = 100;
+                    job.message = 'ข้าม (ชื่อซ้ำ)';
+                    return;
+                  }
+                  if (!r || !r.ok || !r.uploadUrl) {
+                    fallbackJobs.push(job);
+                    return;
+                  }
+                  readyEntries.push({
+                    job: job,
+                    uploadUrl: r.uploadUrl,
+                    mimeType: r.mimeType || inferMimeType(job.file.type, job.name),
+                    finalName: r.finalName || job.name,
+                    replaceFileIds: Array.isArray(r.replaceFileIds) ? r.replaceFileIds : []
+                  });
+                });
+
+                renderUploadPanel();
+                if (fallbackJobs.length > 0) {
+                  revertJobsToForeground(fallbackJobs);
+                }
+
+                // จัดกลุ่มไม่เกิน 10 ไฟล์และขนาดรวมไม่เกิน 200 MB (ไฟล์เดี่ยว > 200 MB แยกกลุ่มเดี่ยว)
+                const batches = [];
+                let curBatch = [];
+                let curBytes = 0;
+
+                readyEntries.forEach(function (entry) {
+                  const fSize = entry.job.file.size || 0;
+                  if (fSize > BG_FETCH_MAX_BATCH_BYTES) {
+                    if (curBatch.length > 0) {
+                      batches.push(curBatch);
+                      curBatch = [];
+                      curBytes = 0;
+                    }
+                    batches.push([entry]);
+                    return;
+                  }
+                  if (
+                    curBatch.length >= BG_FETCH_MAX_BATCH_FILES ||
+                    (curBatch.length > 0 && curBytes + fSize > BG_FETCH_MAX_BATCH_BYTES)
+                  ) {
+                    batches.push(curBatch);
+                    curBatch = [];
+                    curBytes = 0;
+                  }
+                  curBatch.push(entry);
+                  curBytes += fSize;
+                });
+                if (curBatch.length > 0) {
+                  batches.push(curBatch);
+                }
+
+                return batches.reduce(function (bChain, batchEntries) {
+                  return bChain.then(function () {
+                    return launchBgBatch(batchEntries, group.targetFolderId);
+                  });
+                }, Promise.resolve());
+              })
+              .catch(function () {
+                revertJobsToForeground(sliceJobs, 'เตรียมโหมดพื้นหลังไม่สำเร็จ สลับเป็นโหมดแบ่งส่งทีละ 16 MB อัตโนมัติ');
+              });
+          });
+        }, Promise.resolve());
+      });
+    }
+
+    function syncBackgroundUploads() {
+      if (!isBackgroundFetchSupported() || state.bgSyncRunning || !state.token) return;
+      state.bgSyncRunning = true;
+
+      Promise.all([
+        BgUploadStore.getAll(),
+        state.swReg.backgroundFetch.getIds().catch(function () { return []; })
+      ])
+        .then(function (pair) {
+          const metas = pair[0] || [];
+          const activeIds = pair[1] || [];
+          const activeSet = {};
+          activeIds.forEach(function (id) { activeSet[id] = true; });
+          const now = Date.now();
+          let finishedFilesTotal = 0;
+          let shouldRefresh = false;
+
+          const tasks = metas.map(function (meta) {
+            if (!meta || !meta.id) return Promise.resolve();
+
+            // ล้างรายการเก่าเกิน 7 วัน
+            if (meta.createdAt && now - meta.createdAt > BG_META_MAX_AGE_MS && !activeSet[meta.id]) {
+              return BgUploadStore.remove(meta.id);
+            }
+
+            if (activeSet[meta.id]) {
+              return state.swReg.backgroundFetch.get(meta.id)
+                .then(function (bgFetch) {
+                  if (!bgFetch) return;
+                  const existsInQueue = state.uploadQueue.some(function (j) { return j.bgFetchId === meta.id; });
+                  if (!existsInQueue) {
+                    const count = Array.isArray(meta.fileNames) ? meta.fileNames.length : 1;
+                    const label = count === 1 ? (meta.fileNames[0] || 'ไฟล์สำรอง') : ('กลุ่มไฟล์พื้นหลัง (' + count + ' ไฟล์)');
+                    state.uploadQueue.push({
+                      id: 'bgrow_' + meta.id,
+                      bgFetchId: meta.id,
+                      file: null,
+                      name: label,
+                      targetFolderId: meta.targetFolderId || '',
+                      conflictMode: 'skip',
+                      status: 'bg_running',
+                      progress: 1,
+                      message: 'กำลังอัปโหลดพื้นหลัง (ปิดจอได้)'
+                    });
+                  }
+                  attachBgFetchListeners(bgFetch, meta, null);
+                })
+                .catch(function () {});
+            }
+
+            if (meta.status === 'done') {
+              const fileCount = Array.isArray(meta.fileNames) ? meta.fileNames.length : 1;
+              finishedFilesTotal += fileCount;
+              shouldRefresh = true;
+              const existingRows = state.uploadQueue.filter(function (j) { return j.bgFetchId === meta.id; });
+              existingRows.forEach(function (j) {
+                j.status = 'done';
+                j.progress = 100;
+                j.message = 'สำเร็จ (พื้นหลัง)';
+              });
+              return finalizeReplaceDuplicatesSafe(meta.pendingReplaceFileIds || [])
+                .then(function () {
+                  return BgUploadStore.remove(meta.id);
+                });
+            }
+
+            if (meta.status === 'error') {
+              const existingErrRows = state.uploadQueue.filter(function (j) { return j.bgFetchId === meta.id; });
+              existingErrRows.forEach(function (j) {
+                j.status = 'error';
+                j.progress = 100;
+                j.message = 'อัปโหลดพื้นหลังไม่สำเร็จ กรุณาลองใหม่';
+              });
+              return BgUploadStore.remove(meta.id);
+            }
+
+            // กรณี status === 'running' แต่หายไปจาก getIds() แล้ว (เช่น ถูกยกเลิกนอกแอป)
+            return BgUploadStore.remove(meta.id);
+          });
+
+          return Promise.all(tasks).then(function () {
+            renderUploadPanel();
+            if (finishedFilesTotal > 0) {
+              showToast('อัปโหลดพื้นหลังเสร็จสิ้น ' + finishedFilesTotal + ' ไฟล์', 'success');
+            }
+            if (shouldRefresh) {
+              if (state.mode === 'files') {
+                loadFolder(state.currentFolderId || state.rootFolderId);
+              }
+              refreshStorage();
+            }
+          });
+        })
+        .catch(function () {})
+        .then(function () {
+          state.bgSyncRunning = false;
+        });
+    }
+
     function renderUploadPanel() {
       const panel = $('uploadPanel');
       const body = $('uploadPanelBody');
+      const badge = $('uploadBgBadge');
       if (state.uploadQueue.length === 0) {
         panel.classList.add('hidden');
+        if (badge) badge.classList.add('hidden');
         return;
       }
       panel.classList.remove('hidden');
@@ -1873,11 +2573,29 @@
       const doneCount = state.uploadQueue.filter(function (j) {
         return j.status === 'done' || j.status === 'skipped' || j.status === 'error';
       }).length;
+      const hasBgActive = state.uploadQueue.some(function (j) {
+        return j.status === 'bg_running' || j.status === 'preparing';
+      });
+      const hasFgActive = state.uploadQueue.some(function (j) {
+        return j.status === 'running' || j.status === 'pending';
+      });
       const total = state.uploadQueue.length;
       $('uploadPanelTitle').textContent =
         doneCount === total
           ? 'อัปโหลดเสร็จสิ้น (' + doneCount + '/' + total + ')'
           : 'กำลังอัปโหลด (' + doneCount + '/' + total + ')';
+
+      if (badge) {
+        if (hasBgActive) {
+          badge.textContent = 'พื้นหลัง • ปิดจอได้';
+          badge.className = 'upload-bg-badge bg-active';
+        } else if (hasFgActive) {
+          badge.textContent = 'แบ่งส่ง • เปิดจอไว้';
+          badge.className = 'upload-bg-badge fg-active';
+        } else {
+          badge.className = 'upload-bg-badge hidden';
+        }
+      }
 
       body.innerHTML = state.uploadQueue
         .map(function (job) {
@@ -1887,17 +2605,32 @@
           else if (job.status === 'skipped') { cls = 'upload-status-skip'; barCls = ' skip'; }
           else if (job.status === 'error') { cls = 'upload-status-err'; barCls = ' error'; }
 
+          const cancelBtnHtml = (job.status === 'bg_running' && job.bgFetchId)
+            ? '<button type="button" class="upload-cancel-btn" data-cancel-bg="' + escapeHtml(job.bgFetchId) + '">ยกเลิก</button>'
+            : '';
+
           return (
             '<div class="upload-item">' +
             '<div class="upload-item-row">' +
             '<span class="upload-item-name" title="' + escapeHtml(job.name) + '">' + escapeHtml(job.name) + '</span>' +
-            '<span class="' + cls + '">' + escapeHtml(job.message) + '</span>' +
+            '<span class="upload-item-meta"><span class="' + cls + '">' + escapeHtml(job.message) + '</span>' + cancelBtnHtml + '</span>' +
             '</div>' +
             '<div class="progress-track"><div class="progress-fill' + barCls + '" style="width:' + job.progress + '%"></div></div>' +
             '</div>'
           );
         })
         .join('');
+
+      body.querySelectorAll('[data-cancel-bg]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const bgId = btn.getAttribute('data-cancel-bg');
+          const bgFetch = state.bgActiveMap[bgId];
+          if (bgFetch && typeof bgFetch.abort === 'function') {
+            btn.disabled = true;
+            bgFetch.abort().catch(function () {});
+          }
+        });
+      });
     }
 
     function readFileAsBase64(file) {
@@ -2069,7 +2802,25 @@
                 return uploadNextChunk(0);
               })
               .catch(function (err) {
-                if (err.noRetry || attempt >= CHUNK_MAX_RETRIES) {
+                if (err.noRetry) {
+                  throw err;
+                }
+                if (document.hidden || navigator.onLine === false) {
+                  job.message = 'หยุดชั่วคราว (จะอัปโหลดต่ออัตโนมัติเมื่อเปิดหน้าจอ/ออนไลน์)...';
+                  renderUploadPanel();
+                  return waitUntilVisibleAndOnline()
+                    .then(function () {
+                      return queryDriveUploadOffset(uploadUrl, total);
+                    })
+                    .then(function (status) {
+                      if (status.done) return true;
+                      if (status.offset !== null && status.offset >= 0 && status.offset <= total) {
+                        offset = status.offset;
+                      }
+                      return uploadNextChunk(attempt);
+                    });
+                }
+                if (attempt >= CHUNK_MAX_RETRIES) {
                   throw err;
                 }
                 const nextAttempt = attempt + 1;
@@ -2108,6 +2859,7 @@
       const next = state.uploadQueue.find(function (j) { return j.status === 'pending'; });
       if (!next) {
         state.uploading = false;
+        releaseWakeLock();
         renderUploadPanel();
         if (state.mode === 'files') {
           loadFolder(state.currentFolderId || state.rootFolderId);
@@ -2117,6 +2869,7 @@
       }
 
       state.uploading = true;
+      acquireWakeLock();
       next.status = 'running';
       next.progress = 2;
       next.message = next.file.size > UPLOAD_CHUNK_BYTES ? 'กำลังเตรียมแบ่งส่งไฟล์...' : 'กำลังเตรียมอัปโหลด...';
@@ -2562,6 +3315,7 @@
       $('settingsNewPassConfirm').value = '';
       $('settingsRootFolderInput').value = '';
       $('settingsCurrentRootText').textContent = 'โฟลเดอร์ปัจจุบัน: ' + state.rootFolderName + ' (' + state.rootFolderId + ')';
+      updateBgUploadSettingsUI();
       setModalOpen('settingsModal', true);
     }
 
@@ -3054,10 +3808,38 @@
         e.target.value = '';
       });
       $('uploadPanelCloseBtn').addEventListener('click', function () {
-        if (!state.uploading) {
+        const hasAnyActive = state.uploadQueue.some(function (j) {
+          return j.status === 'pending' || j.status === 'running' || j.status === 'preparing' || j.status === 'bg_running';
+        });
+        if (!state.uploading && !hasAnyActive) {
           state.uploadQueue = [];
         }
         $('uploadPanel').classList.add('hidden');
+      });
+
+      // Background upload settings & Wake Lock resume
+      $('settingsBgUploadToggle').addEventListener('change', function (e) {
+        state.bgUploadEnabled = Boolean(e.target.checked);
+        try {
+          localStorage.setItem(STORAGE_KEY_BG_UPLOAD, state.bgUploadEnabled ? '1' : '0');
+        } catch (err) {}
+        updateBgUploadSettingsUI();
+      });
+      $('requestNotifyBtn').addEventListener('click', function () {
+        if (typeof Notification === 'undefined') return;
+        Notification.requestPermission()
+          .then(function (perm) {
+            updateBgUploadSettingsUI();
+            if (perm === 'granted') {
+              showToast('อนุญาตแจ้งเตือนสถานะอัปโหลดแล้ว', 'success');
+            }
+          })
+          .catch(function () {});
+      });
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && state.uploading) {
+          acquireWakeLock();
+        }
       });
 
       // Duplicate file resolution modal
@@ -3347,6 +4129,7 @@
           showAppShell();
           loadFolder(state.rootFolderId);
           loadFolderTree();
+          syncBackgroundUploads();
         })
         .catch(function (err) {
           $('bootScreen').innerHTML =
@@ -3364,6 +4147,7 @@
     } catch (e) {}
     applyTheme(localStorage.getItem(STORAGE_KEY_THEME) || 'light');
     applyViewMode(state.viewMode);
+    registerServiceWorker();
     bindEvents();
     bootstrapApp();
   })();

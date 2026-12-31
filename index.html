@@ -339,7 +339,10 @@
     <!-- แผงแสดงคิวอัปโหลด -->
     <div id="uploadPanel" class="upload-panel hidden">
       <div class="upload-panel-header">
-        <span id="uploadPanelTitle">กำลังอัปโหลด...</span>
+        <div class="upload-panel-title-wrap">
+          <span id="uploadPanelTitle">กำลังอัปโหลด...</span>
+          <span id="uploadBgBadge" class="upload-bg-badge hidden"></span>
+        </div>
         <button id="uploadPanelCloseBtn" type="button" class="icon-btn" style="width: 26px; height: 26px;" title="ปิด">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -479,6 +482,16 @@
               <input type="password" id="settingsNewPassConfirm" class="form-input" placeholder="กรอกรหัสผ่านใหม่อีกครั้ง..." autocomplete="new-password" />
             </div>
             <button id="saveSecurityBtn" type="button" class="btn btn-primary btn-sm">เปลี่ยนรหัสผ่านเข้าเว็บแอป</button>
+          </div>
+
+          <div class="settings-section">
+            <h4 class="settings-heading">การอัปโหลดพื้นหลัง (ปิดหน้าจอได้)</h4>
+            <label class="switch-row" for="settingsBgUploadToggle" style="cursor: pointer;">
+              <span>เปิดโหมดอัปโหลดพื้นหลังอัตโนมัติ</span>
+              <input type="checkbox" id="settingsBgUploadToggle" />
+            </label>
+            <div id="settingsBgUploadStatus" class="form-hint" style="margin-bottom: 10px;"></div>
+            <button id="requestNotifyBtn" type="button" class="btn btn-sm">อนุญาตแจ้งเตือนสถานะอัปโหลด</button>
           </div>
 
           <div class="settings-section">
