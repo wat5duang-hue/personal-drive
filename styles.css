@@ -1146,6 +1146,7 @@
   }
 
   .upload-status-ok { color: var(--success); font-weight: 600; white-space: nowrap; }
+  .upload-status-skip { color: var(--warning); font-weight: 600; white-space: nowrap; }
   .upload-status-err { color: var(--danger); font-weight: 600; white-space: nowrap; }
   .upload-status-run { color: var(--primary); font-weight: 600; white-space: nowrap; }
 
@@ -1164,7 +1165,34 @@
   }
 
   .progress-fill.done { background: var(--success); }
+  .progress-fill.skip { background: var(--warning); }
   .progress-fill.error { background: var(--danger); }
+
+  .dup-file-list {
+    max-height: 180px;
+    overflow-y: auto;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 8px 12px;
+    background: var(--bg-surface-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
+  }
+
+  .dup-file-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--border-color);
+    word-break: break-word;
+  }
+
+  .dup-file-row:last-child {
+    border-bottom: none;
+  }
 
   /* ================= Toast ================= */
   .toast-container {

@@ -628,6 +628,29 @@
       </div>
     </div>
 
+    <!-- Modal: พบไฟล์ชื่อซ้ำระหว่างอัปโหลด -->
+    <div id="duplicateUploadModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 class="modal-title">พบไฟล์ชื่อซ้ำในโฟลเดอร์นี้</h3>
+          <button type="button" class="icon-btn" data-close-modal="duplicateUploadModal">✕</button>
+        </div>
+        <div class="modal-body">
+          <p id="dupSummaryText" style="margin: 0 0 12px; color: var(--text-secondary);"></p>
+          <div id="dupFileList" class="dup-file-list"></div>
+          <div class="form-hint" style="margin-top: 10px;">
+            เลือกวิธีจัดการ: <strong>ข้าม</strong> จะไม่อัปโหลดไฟล์ที่ซ้ำ, <strong>เขียนทับ</strong> จะย้ายไฟล์เดิมลงถังขยะหลังอัปโหลดสำเร็จ, หรือ <strong>เปลี่ยนชื่ออัตโนมัติ</strong> เช่น name (1).jpg
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-sm" data-close-modal="duplicateUploadModal">ยกเลิก</button>
+          <button type="button" id="dupRenameBtn" class="btn btn-sm">เปลี่ยนชื่ออัตโนมัติ</button>
+          <button type="button" id="dupReplaceBtn" class="btn btn-sm btn-danger">เขียนทับไฟล์เดิม</button>
+          <button type="button" id="dupSkipBtn" class="btn btn-sm btn-primary">ข้ามไฟล์ที่ซ้ำ (แนะนำ)</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Modal: ยืนยันการลบ -->
     <div id="confirmModal" class="modal-backdrop hidden">
       <div class="modal-card">

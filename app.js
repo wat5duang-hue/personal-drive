@@ -46,6 +46,7 @@
       thumbCache: {},
       thumbLoadSeq: 0,
       confirmCallback: null,
+      pendingUploadBatch: null,
       uploadQueue: [],
       uploading: false,
       // สถานะการล็อกรายโฟลเดอร์ (เก็บคีย์และ token ใน RAM เท่านั้น ไม่บันทึกลง storage)
@@ -1751,20 +1752,97 @@
       if (files.length === 0) return;
 
       const targetFolderId = state.currentFolderId || state.rootFolderId;
+      const existingNames = {};
+      state.items.forEach(function (it) {
+        if (!it.isFolder && it.name) {
+          existingNames[String(it.name).trim().toLowerCase()] = true;
+        }
+      });
+      state.uploadQueue.forEach(function (j) {
+        if (
+          j.targetFolderId === targetFolderId &&
+          (j.status === 'pending' || j.status === 'running' || j.status === 'done') &&
+          j.name
+        ) {
+          existingNames[String(j.name).trim().toLowerCase()] = true;
+        }
+      });
+
+      const seenInBatch = {};
+      const duplicateNames = [];
+      const dupAdded = {};
+      files.forEach(function (f) {
+        const key = String(f.name || '').trim().toLowerCase();
+        if (existingNames[key] || seenInBatch[key]) {
+          if (!dupAdded[key]) {
+            dupAdded[key] = true;
+            duplicateNames.push(f.name);
+          }
+        }
+        seenInBatch[key] = true;
+      });
+
+      if (duplicateNames.length > 0) {
+        state.pendingUploadBatch = {
+          files: files,
+          targetFolderId: targetFolderId,
+          existingNames: existingNames
+        };
+        $('dupSummaryText').textContent =
+          'พบไฟล์ชื่อซ้ำ ' + duplicateNames.length + ' รายการ จากทั้งหมด ' + files.length + ' ไฟล์ที่เลือก';
+        $('dupFileList').innerHTML = duplicateNames
+          .map(function (name) {
+            return '<div class="dup-file-row"><span>•</span><span>' + escapeHtml(name) + '</span></div>';
+          })
+          .join('');
+        setModalOpen('duplicateUploadModal', true);
+        return;
+      }
+
+      enqueueUploadFiles(files, targetFolderId, 'skip', existingNames);
+    }
+
+    function enqueueUploadFiles(files, targetFolderId, conflictMode, existingNames) {
+      const seen = {};
+      const existing = existingNames || {};
+      let skippedCount = 0;
 
       files.forEach(function (file) {
+        const key = String(file.name || '').trim().toLowerCase();
+        const isDup = Boolean(existing[key] || seen[key]);
+        seen[key] = true;
+
+        if (conflictMode === 'skip' && isDup) {
+          skippedCount++;
+          state.uploadQueue.push({
+            id: 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+            file: file,
+            name: file.name,
+            targetFolderId: targetFolderId,
+            conflictMode: 'skip',
+            status: 'skipped',
+            progress: 100,
+            message: 'ข้าม (ชื่อซ้ำ)'
+          });
+          return;
+        }
+
         const tooBig = file.size > MAX_DIRECT_UPLOAD_BYTES;
-        const job = {
+        state.uploadQueue.push({
           id: 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
           file: file,
           name: file.name,
           targetFolderId: targetFolderId,
+          conflictMode: conflictMode || 'skip',
           status: tooBig ? 'error' : 'pending',
           progress: tooBig ? 100 : 0,
           message: tooBig ? 'ไฟล์ใหญ่เกินขีดจำกัด' : 'รอคิว'
-        };
-        state.uploadQueue.push(job);
+        });
       });
+
+      if (skippedCount > 0) {
+        showToast('ข้ามไฟล์ที่ชื่อซ้ำ ' + skippedCount + ' รายการ', 'success');
+      }
 
       renderUploadPanel();
       if (!state.uploading) {
@@ -1781,7 +1859,9 @@
       }
       panel.classList.remove('hidden');
 
-      const doneCount = state.uploadQueue.filter(function (j) { return j.status === 'done' || j.status === 'error'; }).length;
+      const doneCount = state.uploadQueue.filter(function (j) {
+        return j.status === 'done' || j.status === 'skipped' || j.status === 'error';
+      }).length;
       const total = state.uploadQueue.length;
       $('uploadPanelTitle').textContent =
         doneCount === total
@@ -1793,6 +1873,7 @@
           let cls = 'upload-status-run';
           let barCls = '';
           if (job.status === 'done') { cls = 'upload-status-ok'; barCls = ' done'; }
+          else if (job.status === 'skipped') { cls = 'upload-status-skip'; barCls = ' skip'; }
           else if (job.status === 'error') { cls = 'upload-status-err'; barCls = ' error'; }
 
           return (
@@ -1942,13 +2023,17 @@
         resolvedMime,
         total,
         window.location.origin,
-        getFolderTokensMap()
+        getFolderTokensMap(),
+        job.conflictMode || 'skip'
       )
         .catch(function (err) {
           err.isInitError = true;
           throw err;
         })
         .then(function (initRes) {
+          if (initRes && initRes.skipped) {
+            return { skipped: true };
+          }
           if (!initRes || !initRes.uploadUrl) {
             const noUrlErr = new Error('ไม่ได้รับลิงก์สำหรับอัปโหลดตรงเข้า Google Drive');
             noUrlErr.isInitError = true;
@@ -1956,6 +2041,7 @@
           }
           const uploadUrl = initRes.uploadUrl;
           const mimeType = initRes.mimeType || resolvedMime;
+          const replaceFileIds = Array.isArray(initRes.replaceFileIds) ? initRes.replaceFileIds : [];
           const totalChunks = Math.ceil(total / UPLOAD_CHUNK_BYTES);
           let offset = 0;
 
@@ -1996,7 +2082,14 @@
               });
           }
 
-          return uploadNextChunk(0);
+          return uploadNextChunk(0).then(function () {
+            if (replaceFileIds.length > 0) {
+              return callServer('finalizeReplaceDuplicates', state.token, replaceFileIds, getFolderTokensMap())
+                .catch(function () {})
+                .then(function () { return { skipped: false }; });
+            }
+            return { skipped: false };
+          });
         });
     }
 
@@ -2035,7 +2128,9 @@
                 next.name,
                 inferMimeType(next.file.type, next.name),
                 base64,
-                getFolderTokensMap()
+                getFolderTokensMap(),
+                '',
+                next.conflictMode || 'skip'
               );
             });
           }
@@ -2044,10 +2139,16 @@
           }
           throw directErr;
         })
-        .then(function () {
-          next.status = 'done';
-          next.progress = 100;
-          next.message = 'สำเร็จ';
+        .then(function (res) {
+          if (res && res.skipped) {
+            next.status = 'skipped';
+            next.progress = 100;
+            next.message = 'ข้าม (ชื่อซ้ำ)';
+          } else {
+            next.status = 'done';
+            next.progress = 100;
+            next.message = 'สำเร็จ';
+          }
         })
         .catch(function (err) {
           next.status = 'error';
@@ -2947,6 +3048,18 @@
         }
         $('uploadPanel').classList.add('hidden');
       });
+
+      // Duplicate file resolution modal
+      function resolveDuplicateBatch(mode) {
+        const batch = state.pendingUploadBatch;
+        state.pendingUploadBatch = null;
+        setModalOpen('duplicateUploadModal', false);
+        if (!batch) return;
+        enqueueUploadFiles(batch.files, batch.targetFolderId, mode, batch.existingNames);
+      }
+      $('dupSkipBtn').addEventListener('click', function () { resolveDuplicateBatch('skip'); });
+      $('dupReplaceBtn').addEventListener('click', function () { resolveDuplicateBatch('replace'); });
+      $('dupRenameBtn').addEventListener('click', function () { resolveDuplicateBatch('rename'); });
 
       // Topbar
       $('searchInput').addEventListener('input', function () {
