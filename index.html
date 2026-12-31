@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ที่เก็บไฟล์ส่วนตัว</title>
+    <title>ระบบสำรองข้อมูล</title>
     <meta name="theme-color" content="#2563eb" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="manifest" href="./manifest.json" />
@@ -20,7 +20,7 @@
     <div id="bootScreen" class="lock-screen">
       <div class="lock-card">
         <div class="spinner" style="margin: 0 auto 14px;"></div>
-        <div style="font-weight: 600;">กำลังเชื่อมต่อ Google Drive...</div>
+        <div style="font-weight: 600;">กำลังเชื่อมต่อระบบสำรองข้อมูล...</div>
         <div style="font-size: 12.5px; color: var(--text-muted); margin-top: 4px;">กรุณารอสักครู่</div>
       </div>
     </div>
@@ -30,11 +30,11 @@
       <div class="lock-card">
         <div class="brand-icon">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
           </svg>
         </div>
-        <h1>ตั้งรหัสผ่านเข้าใช้งานครั้งแรก</h1>
-        <p>ตั้งรหัสผ่านส่วนตัวเพื่อป้องกันการเข้าถึงพื้นที่เก็บไฟล์ของคุณ (ระบบจะถามรหัสนี้ทุกครั้งเมื่อเปิดหรือรีเฟรชหน้าเว็บ)</p>
+        <h1>ตั้งค่ารหัสผ่านเริ่มต้น</h1>
+        <p>กำหนดรหัสผ่านสำหรับเข้าใช้งานระบบสำรองข้อมูล (ระบบจะขอรหัสผ่านทุกครั้งเมื่อเปิดหรือรีเฟรชหน้าเว็บ)</p>
         <form id="setupPassForm" class="lock-form">
           <div class="form-field">
             <label for="setupPassInput" class="form-label">รหัสผ่านใหม่ (อย่างน้อย 4 ตัวอักษร)</label>
@@ -60,26 +60,25 @@
             <div id="setupPassError" class="form-error hidden"></div>
           </div>
           <button type="submit" id="setupPassSubmitBtn" class="btn btn-primary" style="width: 100%; padding: 10px;">
-            ตั้งรหัสผ่านและเข้าใช้งาน
+            บันทึกรหัสผ่านและเข้าสู่ระบบ
           </button>
         </form>
       </div>
     </div>
 
-    <!-- หน้าจอล็อกด้วยรหัสผ่านส่วนตัว -->
+    <!-- หน้าจอเข้าสู่ระบบ -->
     <div id="lockScreen" class="lock-screen hidden">
       <div class="lock-card">
         <div class="brand-icon">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+            <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
           </svg>
         </div>
-        <h1>ที่เก็บไฟล์ส่วนตัว</h1>
-        <p>กรุณากรอกรหัสผ่านส่วนตัวเพื่อเข้าใช้งานพื้นที่เก็บไฟล์ของคุณ</p>
+        <h1>ระบบสำรองข้อมูล</h1>
+        <p>กรุณากรอกรหัสผ่านเพื่อเข้าสู่ระบบสำรองข้อมูล</p>
         <form id="lockForm" class="lock-form">
           <div class="form-field">
-            <label for="lockPasswordInput" class="form-label">รหัสผ่านส่วนตัว</label>
+            <label for="lockPasswordInput" class="form-label">รหัสผ่าน</label>
             <input
               type="password"
               id="lockPasswordInput"
@@ -91,7 +90,7 @@
             <div id="lockError" class="form-error hidden"></div>
           </div>
           <button type="submit" id="lockSubmitBtn" class="btn btn-primary" style="width: 100%; padding: 10px;">
-            ปลดล็อกเข้าใช้งาน
+            เข้าสู่ระบบ
           </button>
         </form>
       </div>
@@ -110,8 +109,8 @@
             </svg>
           </div>
           <div class="brand-text">
-            <span class="brand-title">ที่เก็บไฟล์ส่วนตัว</span>
-            <span id="sidebarRootName" class="brand-subtitle">Google Drive</span>
+            <span class="brand-title">ระบบสำรองข้อมูล</span>
+            <span id="sidebarRootName" class="brand-subtitle">คลาวด์สตอเรจ</span>
           </div>
         </div>
 
@@ -366,7 +365,7 @@
                 type="text"
                 id="newFolderNameInput"
                 class="form-input"
-                placeholder="เช่น เอกสารส่วนตัว, รูปภาพทริป"
+                placeholder="เช่น เอกสารงาน, ข้อมูลสำรอง 2569"
                 maxlength="200"
                 required
               />
@@ -551,7 +550,7 @@
                 </svg>
               </span>
               <div>
-                <div id="unlockFolderTitle" style="font-weight: 700;">โฟลเดอร์ส่วนตัว</div>
+                <div id="unlockFolderTitle" style="font-weight: 700;">โฟลเดอร์สำรองข้อมูล</div>
                 <div class="form-hint">กรุณากรอกรหัสผ่านเพื่อถอดรหัสและเปิดดูไฟล์</div>
               </div>
             </div>

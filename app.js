@@ -16,7 +16,7 @@
       passwordEnabled: true,
       userEmail: '',
       rootFolderId: '',
-      rootFolderName: 'ที่เก็บไฟล์ส่วนตัว',
+      rootFolderName: 'ระบบสำรองข้อมูล',
       currentFolderId: '',
       breadcrumbs: [],
       mode: 'files', // 'files' | 'search' | 'trash'
@@ -556,7 +556,7 @@
     function parseFolderLockedError(msg) {
       const m = String(msg || '').match(/FOLDER_LOCKED:([^:]+):([\s\S]*)/);
       if (!m) return null;
-      return { lockRootId: m[1], lockRootName: m[2] || 'โฟลเดอร์ส่วนตัว' };
+      return { lockRootId: m[1], lockRootName: m[2] || 'โฟลเดอร์สำรองข้อมูล' };
     }
 
     function handleUnauthorized() {
@@ -1321,7 +1321,7 @@
     function openUnlockFolderModal(folderId, folderName, afterUnlockCallback) {
       state.unlockTarget = {
         folderId: folderId,
-        folderName: folderName || 'โฟลเดอร์ส่วนตัว',
+        folderName: folderName || 'โฟลเดอร์สำรองข้อมูล',
         afterUnlockCallback: afterUnlockCallback || null
       };
       $('unlockFolderTitle').textContent = state.unlockTarget.folderName;
@@ -2772,7 +2772,7 @@
           }
           state.userEmail = status.userEmail || '';
           state.rootFolderId = status.rootFolderId || '';
-          state.rootFolderName = status.rootFolderName || 'ที่เก็บไฟล์ส่วนตัว';
+          state.rootFolderName = status.rootFolderName || 'ระบบสำรองข้อมูล';
           $('sidebarRootName').textContent = state.rootFolderName;
           $('userEmailText').textContent = state.userEmail ? 'บัญชี: ' + state.userEmail : '';
           updateStorageUI(status.storage);
