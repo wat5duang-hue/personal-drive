@@ -305,12 +305,12 @@
                 </svg>
               </span>
               <div>
-                <div id="lockBannerTitle" class="lock-banner-title">โฟลเดอร์เข้ารหัส AES-256</div>
-                <div class="lock-banner-sub">ไฟล์ใหม่ที่อัปโหลดที่นี่จะถูกเข้ารหัสก่อนส่งขึ้น Google Drive (สูงสุด 25 MB ต่อไฟล์)</div>
+                <div id="lockBannerTitle" class="lock-banner-title">โฟลเดอร์ล็อกด้วยรหัสผ่าน</div>
+                <div class="lock-banner-sub">ซ่อนจากการค้นหาและต้องกรอกรหัสผ่านก่อนเปิดทุกครั้ง (เก็บไฟล์ปกติ เปิดรูป/วิดีโอได้ไว)</div>
               </div>
             </div>
             <div class="lock-banner-actions">
-              <button id="bannerEncryptPlainBtn" type="button" class="btn btn-sm">เข้ารหัสไฟล์เดิม</button>
+              <button id="bannerDecryptLegacyBtn" type="button" class="btn btn-sm hidden">ถอดรหัสไฟล์เก่า (.pvault)</button>
               <button id="bannerManageLockBtn" type="button" class="btn btn-sm">จัดการการล็อก</button>
               <button id="bannerLockNowBtn" type="button" class="btn btn-sm btn-primary">ล็อกโฟลเดอร์ทันที</button>
             </div>
@@ -331,7 +331,7 @@
             <line x1="12" y1="3" x2="12" y2="15"></line>
           </svg>
           <h2>ปล่อยไฟล์ที่นี่เพื่ออัปโหลด</h2>
-          <div>รองรับหลายไฟล์พร้อมกัน (สูงสุด 30 MB ต่อไฟล์ / 25 MB ในโฟลเดอร์เข้ารหัส)</div>
+          <div>รองรับหลายไฟล์พร้อมกัน รวมถึงไฟล์และวิดีโอขนาดใหญ่ (สูงสุด 2 GB ต่อไฟล์)</div>
         </div>
       </main>
     </div>
@@ -502,19 +502,19 @@
       </div>
     </div>
 
-    <!-- Modal: ตั้งค่าล็อกและเข้ารหัสโฟลเดอร์ -->
+    <!-- Modal: ตั้งค่าล็อกโฟลเดอร์ด้วยรหัสผ่าน -->
     <div id="folderLockSetupModal" class="modal-backdrop hidden">
       <div class="modal-card">
         <div class="modal-header">
-          <h3 class="modal-title">ล็อกและเข้ารหัสโฟลเดอร์</h3>
+          <h3 class="modal-title">ล็อกโฟลเดอร์ด้วยรหัสผ่าน</h3>
           <button type="button" class="icon-btn" data-close-modal="folderLockSetupModal">✕</button>
         </div>
         <form id="folderLockSetupForm">
           <div class="modal-body">
-            <div class="warning-box">
-              <strong>คำเตือนสำคัญ:</strong> ไฟล์ในโฟลเดอร์นี้จะถูกเข้ารหัสจริงด้วย <strong>AES-256-GCM</strong> บนเบราว์เซอร์ของคุณก่อนส่งขึ้น Google Drive ต่อให้เปิดใน drive.google.com ก็จะอ่านไม่ได้ และ <strong>หากลืมรหัสผ่านจะไม่สามารถกู้คืนไฟล์ได้</strong>
+            <div id="setupLockFolderName" style="font-weight: 700; margin-bottom: 8px;"></div>
+            <div class="form-hint" style="margin-bottom: 14px;">
+              ตั้งรหัสผ่านสำหรับเปิดโฟลเดอร์นี้ ระบบจะซ่อนไฟล์ข้างในจากการค้นหาและต้องกรอกรหัสผ่านก่อนเปิดทุกครั้ง (ไม่เข้ารหัสเนื้อหาไฟล์ เปิดรูปและวิดีโอได้เร็วปกติ)
             </div>
-            <div id="setupLockFolderName" style="font-weight: 600; margin-bottom: 12px;"></div>
             <div class="form-field">
               <label for="setupLockPassword" class="form-label">รหัสผ่านโฟลเดอร์ (อย่างน้อย 4 ตัวอักษร)</label>
               <input type="password" id="setupLockPassword" class="form-input" placeholder="ตั้งรหัสผ่าน..." required />
@@ -523,22 +523,11 @@
               <label for="setupLockPasswordConfirm" class="form-label">ยืนยันรหัสผ่านอีกครั้ง</label>
               <input type="password" id="setupLockPasswordConfirm" class="form-input" placeholder="กรอกรหัสผ่านซ้ำ..." required />
             </div>
-            <div class="switch-row" style="margin-bottom: 6px;">
-              <div>
-                <div style="font-weight: 600;">เข้ารหัสไฟล์เดิมในโฟลเดอร์นี้ทันที</div>
-                <div class="form-hint">รองรับไฟล์ขนาดไม่เกิน 25 MB (ไฟล์เดิมจะถูกย้ายลงถังขยะ Google Drive)</div>
-              </div>
-              <input type="checkbox" id="setupEncryptExistingCheck" checked />
-            </div>
             <div id="setupLockError" class="form-error hidden" style="margin-top: 8px;"></div>
-            <div id="setupBatchProgress" class="batch-progress-box hidden">
-              <div id="setupBatchLabel" class="batch-progress-label">กำลังเตรียมการ...</div>
-              <div class="progress-track"><div id="setupBatchFill" class="progress-fill"></div></div>
-            </div>
           </div>
           <div class="modal-footer">
             <button type="button" class="btn" id="setupLockCancelBtn" data-close-modal="folderLockSetupModal">ยกเลิก</button>
-            <button type="submit" id="setupLockSubmitBtn" class="btn btn-primary">เปิดใช้การล็อกและเข้ารหัส</button>
+            <button type="submit" id="setupLockSubmitBtn" class="btn btn-primary">ตั้งรหัสล็อกโฟลเดอร์</button>
           </div>
         </form>
       </div>
@@ -548,7 +537,7 @@
     <div id="folderUnlockModal" class="modal-backdrop hidden">
       <div class="modal-card">
         <div class="modal-header">
-          <h3 class="modal-title">โฟลเดอร์นี้ถูกล็อกเข้ารหัส</h3>
+          <h3 class="modal-title">โฟลเดอร์นี้ถูกล็อกด้วยรหัสผ่าน</h3>
           <button type="button" class="icon-btn" data-close-modal="folderUnlockModal">✕</button>
         </div>
         <form id="folderUnlockForm">
@@ -562,7 +551,7 @@
               </span>
               <div>
                 <div id="unlockFolderTitle" style="font-weight: 700;">โฟลเดอร์สำรองข้อมูล</div>
-                <div class="form-hint">กรุณากรอกรหัสผ่านเพื่อถอดรหัสและเปิดดูไฟล์</div>
+                <div class="form-hint">กรุณากรอกรหัสผ่านเพื่อเปิดดูไฟล์ในโฟลเดอร์นี้</div>
               </div>
             </div>
             <div class="form-field">
@@ -580,7 +569,7 @@
       </div>
     </div>
 
-    <!-- Modal: จัดการโฟลเดอร์ที่ล็อกเข้ารหัส -->
+    <!-- Modal: จัดการโฟลเดอร์ที่ล็อก -->
     <div id="folderLockManageModal" class="modal-backdrop hidden">
       <div class="modal-card">
         <div class="modal-header">
@@ -607,24 +596,24 @@
             <button id="manageChangePassBtn" type="button" class="btn btn-primary btn-sm">บันทึกรหัสผ่านใหม่</button>
           </div>
 
-          <div class="settings-section">
-            <h4 class="settings-heading">2. เข้ารหัสไฟล์เดิมที่ยังไม่เข้ารหัส</h4>
+          <div id="manageLegacySection" class="settings-section hidden">
+            <h4 class="settings-heading">ตัวช่วยไฟล์เข้ารหัสเก่า (.pvault)</h4>
             <div class="form-hint" style="margin-bottom: 10px;">
-              สแกนหาไฟล์ปกติที่ยังไม่ได้เข้ารหัสภายในโฟลเดอร์นี้และโฟลเดอร์ย่อย (สูงสุด 25 MB ต่อไฟล์) เพื่อเข้ารหัสเป็น AES-256 ทั้งหมด
+              พบไฟล์ที่เคยเข้ารหัสไว้จากเวอร์ชันก่อน กดปุ่มนี้เพื่อแปลงกลับเป็นไฟล์ปกติทั้งหมดให้เปิดรูปและวิดีโอได้เร็วขึ้น
             </div>
-            <button id="manageEncryptAllBtn" type="button" class="btn btn-sm">สแกนและเข้ารหัสไฟล์เดิมทั้งหมด</button>
+            <button id="manageDecryptLegacyBtn" type="button" class="btn btn-sm">ถอดรหัสไฟล์เก่า (.pvault) กลับเป็นไฟล์ปกติ</button>
           </div>
 
           <div class="settings-section">
-            <h4 class="settings-heading" style="color: var(--danger);">3. ปลดล็อกโฟลเดอร์ถาวร</h4>
+            <h4 class="settings-heading" style="color: var(--danger);">2. ปลดล็อกโฟลเดอร์ถาวร</h4>
             <div class="form-hint" style="margin-bottom: 10px;">
-              ระบบจะถอดรหัสไฟล์ทั้งหมดในโฟลเดอร์นี้กลับเป็นไฟล์ปกติบน Google Drive อัตโนมัติ แล้วยกเลิกการล็อกโฟลเดอร์
+              ยกเลิกการถามรหัสผ่านสำหรับโฟลเดอร์นี้ (หากมีไฟล์ .pvault เก่าค้างอยู่ ระบบจะแปลงกลับเป็นไฟล์ปกติให้ก่อนอัตโนมัติ)
             </div>
             <div class="form-field">
               <label for="manageRemovePass" class="form-label">กรอกรหัสผ่านโฟลเดอร์เพื่อยืนยัน</label>
               <input type="password" id="manageRemovePass" class="form-input" placeholder="รหัสผ่านโฟลเดอร์ปัจจุบัน" />
             </div>
-            <button id="manageRemoveLockBtn" type="button" class="btn btn-danger btn-sm">ถอดรหัสไฟล์ทั้งหมดและปลดล็อกถาวร</button>
+            <button id="manageRemoveLockBtn" type="button" class="btn btn-danger btn-sm">ยกเลิกการล็อกโฟลเดอร์</button>
           </div>
 
           <div id="manageLockError" class="form-error hidden" style="margin-top: 8px;"></div>

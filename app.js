@@ -5,8 +5,10 @@
     const STORAGE_KEY_THEME = 'pdrive_theme';
     const STORAGE_KEY_VIEW = 'pdrive_view_mode';
     const INTERNAL_DRAG_MIME = 'application/x-personal-drive-item';
-    const MAX_UPLOAD_BYTES = 30 * 1024 * 1024; // 30 MB (โฟลเดอร์ปกติ)
-    const MAX_VAULT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB (โฟลเดอร์เข้ารหัส)
+    const MAX_DIRECT_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB (ส่งตรงเข้า Google Drive)
+    const MAX_FALLBACK_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB (fallback ผ่าน Apps Script)
+    const MAX_UPLOAD_BYTES = MAX_DIRECT_UPLOAD_BYTES;
+    const MAX_VAULT_FILE_BYTES = MAX_FALLBACK_UPLOAD_BYTES;
     const PBKDF2_ITERATIONS = 150000;
     const VAULT_MAGIC = [0x50, 0x56, 0x45, 0x31]; // "PVE1"
 
@@ -595,13 +597,10 @@
         if (state.unlockedFolders[item.id]) {
           return '<span class="lock-pill lock-pill-unlocked">ปลดล็อกแล้ว</span>';
         }
-        return '<span class="lock-pill lock-pill-locked">ล็อกเข้ารหัส</span>';
+        return '<span class="lock-pill lock-pill-locked">ล็อกรหัสผ่าน</span>';
       }
       if (!item.isFolder && item.isEncrypted) {
-        return '<span class="lock-pill lock-pill-enc">AES-256</span>';
-      }
-      if (!item.isFolder && state.mode === 'files' && state.lockContext && state.lockContext.isInsideLocked && !item.isEncrypted) {
-        return '<span class="lock-pill lock-pill-plain">ยังไม่เข้ารหัส</span>';
+        return '<span class="lock-pill lock-pill-enc">เข้ารหัสเดิม</span>';
       }
       return '';
     }
@@ -817,7 +816,10 @@
       const banner = $('lockContextBanner');
       if (state.mode === 'files' && state.lockContext && state.lockContext.isInsideLocked) {
         banner.classList.remove('hidden');
-        $('lockBannerTitle').textContent = 'โฟลเดอร์เข้ารหัส: ' + state.lockContext.lockRootName;
+        $('lockBannerTitle').textContent = 'โฟลเดอร์ล็อกด้วยรหัสผ่าน: ' + state.lockContext.lockRootName;
+        const hasLegacy = state.items.some(function (it) { return !it.isFolder && it.isEncrypted; });
+        const legacyBtn = $('bannerDecryptLegacyBtn');
+        if (legacyBtn) legacyBtn.classList.toggle('hidden', !hasLegacy);
       } else {
         banner.classList.add('hidden');
       }
@@ -847,6 +849,7 @@
           const combined = (res.folders || []).concat(res.files || []);
           return hydrateEncryptedItems(combined, state.lockContext.lockRootId).then(function (hydrated) {
             state.items = hydrated;
+            updateLockContextBanner();
             renderItems();
             renderQuickTree();
           });
@@ -1044,8 +1047,8 @@
       if (state.items.length === 0) {
         let title = 'โฟลเดอร์นี้ยังไม่มีไฟล์';
         let desc = state.lockContext && state.lockContext.isInsideLocked
-          ? 'อัปโหลดหรือลากไฟล์มาวางที่นี่ ระบบจะเข้ารหัส AES-256 ให้ก่อนบันทึกลง Google Drive (สูงสุด 25 MB ต่อไฟล์)'
-          : 'กดปุ่ม "อัปโหลดไฟล์" หรือลากไฟล์จากคอมพิวเตอร์มาวางที่นี่ได้เลย';
+          ? 'อัปโหลดหรือลากไฟล์มาวางที่นี่ได้เลย (เก็บไฟล์ปกติ เปิดรูป/วิดีโอได้ไว สูงสุด 2 GB ต่อไฟล์)'
+          : 'กดปุ่ม "อัปโหลดไฟล์" หรือลากไฟล์และวิดีโอมาวางที่นี่ได้เลย (สูงสุด 2 GB ต่อไฟล์)';
         if (state.mode === 'trash') {
           title = 'ถังขยะว่างเปล่า';
           desc = 'รายการที่คุณลบจากเว็บแอปนี้จะมาปรากฏที่นี่เพื่อให้กู้คืนได้';
@@ -1446,19 +1449,11 @@
     // ================= Folder Lock & Encryption Flows =================
 
     function openSetupFolderLockModal(folderItem) {
-      try {
-        VaultCrypto.ensureSupported();
-      } catch (err) {
-        showToast(err.message, 'error');
-        return;
-      }
       state.setupLockTarget = folderItem;
       $('setupLockFolderName').textContent = 'โฟลเดอร์: ' + folderItem.name;
       $('setupLockPassword').value = '';
       $('setupLockPasswordConfirm').value = '';
-      $('setupEncryptExistingCheck').checked = true;
       $('setupLockError').classList.add('hidden');
-      $('setupBatchProgress').classList.add('hidden');
       $('setupLockSubmitBtn').disabled = false;
       $('setupLockCancelBtn').disabled = false;
       setModalOpen('folderLockSetupModal', true);
@@ -1504,7 +1499,7 @@
 
     function openManageLockModal(lockRootId, lockRootName) {
       state.manageLockRootId = lockRootId;
-      state.manageLockRootName = lockRootName || (state.unlockedFolders[lockRootId] && state.unlockedFolders[lockRootId].lockRootName) || 'โฟลเดอร์เข้ารหัส';
+      state.manageLockRootName = lockRootName || (state.unlockedFolders[lockRootId] && state.unlockedFolders[lockRootId].lockRootName) || 'โฟลเดอร์ที่ล็อก';
       $('manageLockFolderLabel').textContent = 'โฟลเดอร์: ' + state.manageLockRootName;
       $('manageCurrentPass').value = '';
       $('manageNewPass').value = '';
@@ -1512,6 +1507,10 @@
       $('manageRemovePass').value = '';
       $('manageLockError').classList.add('hidden');
       $('manageBatchProgress').classList.add('hidden');
+      const unlocked = state.unlockedFolders[lockRootId];
+      const hasLegacy = Boolean(unlocked && unlocked.dekKey);
+      const legacySec = $('manageLegacySection');
+      if (legacySec) legacySec.classList.toggle('hidden', !hasLegacy);
       setModalOpen('folderLockManageModal', true);
     }
 
@@ -1689,22 +1688,17 @@
       if (files.length === 0) return;
 
       const targetFolderId = state.currentFolderId || state.rootFolderId;
-      const isVaultUpload = Boolean(state.lockContext && state.lockContext.isInsideLocked);
-      const lockRootId = isVaultUpload ? state.lockContext.lockRootId : '';
-      const limitBytes = isVaultUpload ? MAX_VAULT_FILE_BYTES : MAX_UPLOAD_BYTES;
-      const limitLabel = isVaultUpload ? 'เกิน 25 MB (เข้ารหัส)' : 'เกิน 30 MB';
 
       files.forEach(function (file) {
+        const tooBig = file.size > MAX_DIRECT_UPLOAD_BYTES;
         const job = {
           id: 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
           file: file,
           name: file.name,
           targetFolderId: targetFolderId,
-          isVaultUpload: isVaultUpload,
-          lockRootId: lockRootId,
-          status: file.size > limitBytes ? 'error' : 'pending',
-          progress: file.size > limitBytes ? 100 : 0,
-          message: file.size > limitBytes ? limitLabel : 'รอคิว'
+          status: tooBig ? 'error' : 'pending',
+          progress: tooBig ? 100 : 0,
+          message: tooBig ? 'เกิน 2 GB' : 'รอคิว'
         };
         state.uploadQueue.push(job);
       });
@@ -1779,6 +1773,48 @@
       });
     }
 
+    function uploadViaResumable(job) {
+      const resolvedMime = inferMimeType(job.file.type, job.name);
+      return callServer(
+        'createResumableUploadUrl',
+        state.token,
+        job.targetFolderId,
+        job.name,
+        resolvedMime,
+        job.file.size,
+        window.location.origin,
+        getFolderTokensMap()
+      ).then(function (initRes) {
+        if (!initRes || !initRes.uploadUrl) {
+          throw new Error('ไม่ได้รับลิงก์สำหรับอัปโหลดตรงเข้า Google Drive');
+        }
+        return new Promise(function (resolve, reject) {
+          const xhr = new XMLHttpRequest();
+          xhr.open('PUT', initRes.uploadUrl, true);
+          xhr.setRequestHeader('Content-Type', initRes.mimeType || resolvedMime);
+          xhr.upload.onprogress = function (e) {
+            if (e.lengthComputable && e.total > 0) {
+              const pct = Math.min(99, Math.max(5, Math.round((e.loaded / e.total) * 100)));
+              job.progress = pct;
+              job.message = pct + '% • ' + formatBytes(e.loaded) + ' / ' + formatBytes(e.total);
+              renderUploadPanel();
+            }
+          };
+          xhr.onload = function () {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(true);
+            } else {
+              reject(new Error('อัปโหลดตรงไม่สำเร็จ (HTTP ' + xhr.status + ')'));
+            }
+          };
+          xhr.onerror = function () {
+            reject(new Error('เครือข่ายขัดข้องระหว่างอัปโหลดไฟล์'));
+          };
+          xhr.send(job.file);
+        });
+      });
+    }
+
     function processUploadQueue() {
       const next = state.uploadQueue.find(function (j) { return j.status === 'pending'; });
       if (!next) {
@@ -1793,64 +1829,37 @@
 
       state.uploading = true;
       next.status = 'running';
-      next.progress = 20;
-      next.message = next.isVaultUpload ? 'กำลังเข้ารหัส AES-256...' : 'กำลังอ่านไฟล์...';
+      next.progress = 5;
+      next.message = 'กำลังเตรียมอัปโหลด...';
       renderUploadPanel();
 
-      let uploadPromise;
-      if (next.isVaultUpload) {
-        const dekKey = getUnlockedKeyFor(next.lockRootId);
-        if (!dekKey) {
-          uploadPromise = Promise.reject(new Error('โฟลเดอร์ยังไม่ได้ปลดล็อก'));
-        } else {
-          uploadPromise = readFileAsArrayBuffer(next.file).then(function (buf) {
-            const meta = {
-              name: next.name,
-              mimeType: next.file.type || 'application/octet-stream',
-              size: buf.byteLength
-            };
-            return Promise.all([
-              VaultCrypto.encryptFileBytes(buf, dekKey),
-              VaultCrypto.encryptMeta(meta, dekKey)
-            ]).then(function (pair) {
-              next.progress = 65;
-              next.message = 'กำลังอัปโหลดไฟล์เข้ารหัส...';
+      uploadViaResumable(next)
+        .catch(function (directErr) {
+          // หากไฟล์ไม่เกิน 25 MB ให้ fallback ไปใช้อัปโหลดผ่าน Apps Script อัตโนมัติ
+          if (next.file.size <= MAX_FALLBACK_UPLOAD_BYTES) {
+            next.progress = 35;
+            next.message = 'กำลังอัปโหลด...';
+            renderUploadPanel();
+            return readFileAsBase64(next.file).then(function (base64) {
+              next.progress = 70;
               renderUploadPanel();
               return callServer(
                 'uploadFile',
                 state.token,
                 next.targetFolderId,
-                VaultCrypto.randomVaultFileName(),
-                'application/octet-stream',
-                VaultCrypto.uint8ToBase64(pair[0]),
-                getFolderTokensMap(),
-                pair[1]
+                next.name,
+                inferMimeType(next.file.type, next.name),
+                base64,
+                getFolderTokensMap()
               );
             });
-          });
-        }
-      } else {
-        uploadPromise = readFileAsBase64(next.file).then(function (base64) {
-          next.progress = 65;
-          next.message = 'กำลังอัปโหลด...';
-          renderUploadPanel();
-          return callServer(
-            'uploadFile',
-            state.token,
-            next.targetFolderId,
-            next.name,
-            next.file.type || 'application/octet-stream',
-            base64,
-            getFolderTokensMap()
-          );
-        });
-      }
-
-      uploadPromise
+          }
+          throw new Error('กรุณากดเรียกใช้ authorizePermissions ในหน้าแก้ไข Apps Script 1 ครั้งเพื่ออัปโหลดไฟล์เกิน 25 MB');
+        })
         .then(function () {
           next.status = 'done';
           next.progress = 100;
-          next.message = next.isVaultUpload ? 'เข้ารหัสแล้ว' : 'สำเร็จ';
+          next.message = 'สำเร็จ';
         })
         .catch(function (err) {
           next.status = 'error';
@@ -2400,18 +2409,11 @@
       });
 
       // Folder Lock Context Banner
-      $('bannerEncryptPlainBtn').addEventListener('click', function () {
+      $('bannerDecryptLegacyBtn').addEventListener('click', function () {
         if (!state.lockContext || !state.lockContext.lockRootId) return;
         openManageLockModal(state.lockContext.lockRootId, state.lockContext.lockRootName);
-        runEncryptExistingInCurrentLock(
-          state.lockContext.lockRootId,
-          $('manageBatchLabel'),
-          $('manageBatchFill'),
-          $('manageBatchProgress'),
-          function () {
-            refreshCurrentView();
-          }
-        );
+        const btn = $('manageDecryptLegacyBtn');
+        if (btn) btn.click();
       });
       $('bannerManageLockBtn').addEventListener('click', function () {
         if (!state.lockContext || !state.lockContext.lockRootId) return;
@@ -2422,13 +2424,12 @@
         relockFolder(state.lockContext.lockRootId);
       });
 
-      // Setup Folder Lock Form
+      // Setup Folder Lock Form (แบบเร็ว ใช้รหัสผ่านอย่างเดียว ไม่เข้ารหัสไฟล์)
       $('folderLockSetupForm').addEventListener('submit', function (e) {
         e.preventDefault();
         if (!state.setupLockTarget) return;
         const pass = $('setupLockPassword').value;
         const confirm = $('setupLockPasswordConfirm').value;
-        const encryptExisting = $('setupEncryptExistingCheck').checked;
         const errEl = $('setupLockError');
         errEl.classList.add('hidden');
 
@@ -2448,69 +2449,27 @@
         const cancelBtn = $('setupLockCancelBtn');
         submitBtn.disabled = true;
         cancelBtn.disabled = true;
-        state.vaultBusy = true;
 
-        const kdfSalt = VaultCrypto.randomSaltB64();
-        const dekRaw = VaultCrypto.generateDekRaw();
-        let dekKey = null;
-
-        VaultCrypto.importDek(dekRaw)
-          .then(function (imported) {
-            dekKey = imported;
-            return VaultCrypto.deriveKek(pass, kdfSalt);
-          })
-          .then(function (kek) {
-            return VaultCrypto.wrapDek(dekRaw, kek);
-          })
-          .then(function (wrapped) {
-            return callServer(
-              'setupFolderLock',
-              state.token,
-              targetFolder.id,
-              {
-                password: pass,
-                kdfSalt: kdfSalt,
-                dekIv: wrapped.dekIv,
-                wrappedDek: wrapped.wrappedDek
-              },
-              getFolderTokensMap()
-            );
-          })
+        callServer(
+          'setupFolderLock',
+          state.token,
+          targetFolder.id,
+          { password: pass },
+          getFolderTokensMap()
+        )
           .then(function (res) {
             state.unlockedFolders[res.lockRootId] = {
               folderToken: res.folderToken,
-              dekKey: dekKey,
-              dekRaw: dekRaw,
+              dekKey: null,
+              dekRaw: null,
               lockRootName: res.lockRootName
             };
-
-            if (encryptExisting && res.plainFiles && res.plainFiles.length > 0) {
-              $('setupBatchProgress').classList.remove('hidden');
-              return encryptPlainFilesBatch(
-                res.plainFiles,
-                dekKey,
-                $('setupBatchLabel'),
-                $('setupBatchFill')
-              ).then(function (summary) {
-                showToast(
-                  'ล็อกโฟลเดอร์สำเร็จ (เข้ารหัสไฟล์ ' + summary.encrypted + ' ไฟล์' +
-                  (summary.skipped ? ', ข้าม ' + summary.skipped : '') +
-                  (summary.failed ? ', ล้มเหลว ' + summary.failed : '') + ')',
-                  'success'
-                );
-              });
-            } else {
-              showToast('เปิดใช้การล็อกและเข้ารหัสโฟลเดอร์เรียบร้อย', 'success');
-            }
-          })
-          .then(function () {
-            state.vaultBusy = false;
             setModalOpen('folderLockSetupModal', false);
+            showToast('ล็อกโฟลเดอร์ด้วยรหัสผ่านเรียบร้อยแล้ว', 'success');
             loadFolderTree();
             loadFolder(targetFolder.id);
           })
           .catch(function (err) {
-            state.vaultBusy = false;
             errEl.textContent = err.message;
             errEl.classList.remove('hidden');
           })
@@ -2537,22 +2496,34 @@
               errEl.classList.remove('hidden');
               return;
             }
-            return VaultCrypto.deriveKek(pass, res.kdfSalt)
-              .then(function (kek) {
-                return VaultCrypto.unwrapDek(res.wrappedDek, res.dekIv, kek);
-              })
-              .then(function (unwrapped) {
-                state.unlockedFolders[res.lockRootId] = {
-                  folderToken: res.folderToken,
-                  dekKey: unwrapped.dekKey,
-                  dekRaw: unwrapped.dekRaw,
-                  lockRootName: res.lockRootName
-                };
-                const cb = state.unlockTarget.afterUnlockCallback;
-                setModalOpen('folderUnlockModal', false);
-                showToast('ปลดล็อกโฟลเดอร์ ' + res.lockRootName + ' แล้ว', 'success');
-                if (typeof cb === 'function') cb();
-              });
+            if (res.hasLegacyCrypto && res.kdfSalt && res.dekIv && res.wrappedDek) {
+              return VaultCrypto.deriveKek(pass, res.kdfSalt)
+                .then(function (kek) {
+                  return VaultCrypto.unwrapDek(res.wrappedDek, res.dekIv, kek);
+                })
+                .then(function (unwrapped) {
+                  state.unlockedFolders[res.lockRootId] = {
+                    folderToken: res.folderToken,
+                    dekKey: unwrapped.dekKey,
+                    dekRaw: unwrapped.dekRaw,
+                    lockRootName: res.lockRootName
+                  };
+                  const cb = state.unlockTarget.afterUnlockCallback;
+                  setModalOpen('folderUnlockModal', false);
+                  showToast('ปลดล็อกโฟลเดอร์ ' + res.lockRootName + ' แล้ว', 'success');
+                  if (typeof cb === 'function') cb();
+                });
+            }
+            state.unlockedFolders[res.lockRootId] = {
+              folderToken: res.folderToken,
+              dekKey: null,
+              dekRaw: null,
+              lockRootName: res.lockRootName
+            };
+            const cb = state.unlockTarget.afterUnlockCallback;
+            setModalOpen('folderUnlockModal', false);
+            showToast('ปลดล็อกโฟลเดอร์ ' + res.lockRootName + ' แล้ว', 'success');
+            if (typeof cb === 'function') cb();
           })
           .catch(function (err) {
             errEl.textContent = err.message;
@@ -2574,7 +2545,7 @@
         const newPass = $('manageNewPass').value;
         const confirmPass = $('manageNewPassConfirm').value;
 
-        if (!unlocked || !unlocked.dekRaw) {
+        if (!unlocked) {
           errEl.textContent = 'กรุณาปลดล็อกโฟลเดอร์ก่อนเปลี่ยนรหัสผ่าน';
           errEl.classList.remove('hidden');
           return;
@@ -2597,27 +2568,40 @@
 
         const btn = $('manageChangePassBtn');
         btn.disabled = true;
-        const newKdfSalt = VaultCrypto.randomSaltB64();
 
-        VaultCrypto.deriveKek(newPass, newKdfSalt)
-          .then(function (newKek) {
-            return VaultCrypto.wrapDek(unlocked.dekRaw, newKek);
-          })
-          .then(function (wrapped) {
-            return callServer(
-              'changeFolderPassword',
-              state.token,
-              lockRootId,
-              {
-                currentPassword: curPass,
-                newPassword: newPass,
-                kdfSalt: newKdfSalt,
-                dekIv: wrapped.dekIv,
-                wrappedDek: wrapped.wrappedDek
-              },
-              getFolderTokensMap()
-            );
-          })
+        let reqPromise;
+        if (unlocked.dekRaw) {
+          const newKdfSalt = VaultCrypto.randomSaltB64();
+          reqPromise = VaultCrypto.deriveKek(newPass, newKdfSalt)
+            .then(function (newKek) {
+              return VaultCrypto.wrapDek(unlocked.dekRaw, newKek);
+            })
+            .then(function (wrapped) {
+              return callServer(
+                'changeFolderPassword',
+                state.token,
+                lockRootId,
+                {
+                  currentPassword: curPass,
+                  newPassword: newPass,
+                  kdfSalt: newKdfSalt,
+                  dekIv: wrapped.dekIv,
+                  wrappedDek: wrapped.wrappedDek
+                },
+                getFolderTokensMap()
+              );
+            });
+        } else {
+          reqPromise = callServer(
+            'changeFolderPassword',
+            state.token,
+            lockRootId,
+            { currentPassword: curPass, newPassword: newPass },
+            getFolderTokensMap()
+          );
+        }
+
+        reqPromise
           .then(function () {
             $('manageCurrentPass').value = '';
             $('manageNewPass').value = '';
@@ -2633,25 +2617,55 @@
           });
       });
 
-      // Manage Folder Lock: Encrypt Existing Plain Files
-      $('manageEncryptAllBtn').addEventListener('click', function () {
-        if (!state.manageLockRootId) return;
-        $('manageLockError').classList.add('hidden');
-        const btn = $('manageEncryptAllBtn');
+      // Manage Folder Lock: Decrypt Legacy .pvault Files
+      $('manageDecryptLegacyBtn').addEventListener('click', function () {
+        const lockRootId = state.manageLockRootId;
+        const unlocked = state.unlockedFolders[lockRootId];
+        const errEl = $('manageLockError');
+        errEl.classList.add('hidden');
+        if (!unlocked || !unlocked.dekKey) {
+          errEl.textContent = 'ไม่พบคีย์ถอดรหัสไฟล์เก่าในเซสชันนี้ กรุณาล็อกแล้วปลดล็อกโฟลเดอร์ใหม่อีกครั้ง';
+          errEl.classList.remove('hidden');
+          return;
+        }
+        const btn = $('manageDecryptLegacyBtn');
         btn.disabled = true;
-        runEncryptExistingInCurrentLock(
-          state.manageLockRootId,
-          $('manageBatchLabel'),
-          $('manageBatchFill'),
-          $('manageBatchProgress'),
-          function () {
+        state.vaultBusy = true;
+        $('manageBatchProgress').classList.remove('hidden');
+        $('manageBatchLabel').textContent = 'กำลังสแกนไฟล์เข้ารหัสเก่า...';
+        $('manageBatchFill').style.width = '10%';
+
+        callServer('listFolderFilesByEncryption', state.token, lockRootId, true, getFolderTokensMap())
+          .then(function (res) {
+            const encFiles = res.files || [];
+            if (encFiles.length === 0) {
+              $('manageBatchFill').style.width = '100%';
+              $('manageBatchLabel').textContent = 'ไม่พบไฟล์เข้ารหัสเก่าเหลืออยู่แล้ว';
+              showToast('ไม่มีไฟล์ .pvault เก่าให้ถอดรหัสแล้ว', 'success');
+              return { decrypted: 0, failed: 0 };
+            }
+            return decryptAllFilesBatch(encFiles, unlocked.dekKey, $('manageBatchLabel'), $('manageBatchFill'));
+          })
+          .then(function (summary) {
+            if (summary.decrypted > 0) {
+              showToast('ถอดรหัสไฟล์เก่ากลับเป็นไฟล์ปกติแล้ว ' + summary.decrypted + ' ไฟล์', 'success');
+            }
+            if (summary.failed > 0) {
+              showToast('ถอดรหัสไม่สำเร็จ ' + summary.failed + ' ไฟล์', 'error');
+            }
+          })
+          .catch(function (err) {
+            errEl.textContent = err.message;
+            errEl.classList.remove('hidden');
+          })
+          .then(function () {
+            state.vaultBusy = false;
             btn.disabled = false;
             refreshCurrentView();
-          }
-        );
+          });
       });
 
-      // Manage Folder Lock: Decrypt All & Remove Lock Permanently
+      // Manage Folder Lock: Remove Lock Permanently (เร็วใน 1 คลิกถ้าไม่มีไฟล์ .pvault เก่า)
       $('manageRemoveLockBtn').addEventListener('click', function () {
         const lockRootId = state.manageLockRootId;
         const unlocked = state.unlockedFolders[lockRootId];
@@ -2659,7 +2673,7 @@
         const errEl = $('manageLockError');
         errEl.classList.add('hidden');
 
-        if (!unlocked || !unlocked.dekKey) {
+        if (!unlocked) {
           errEl.textContent = 'กรุณาปลดล็อกโฟลเดอร์ก่อน';
           errEl.classList.remove('hidden');
           return;
@@ -2677,41 +2691,37 @@
         state.vaultBusy = true;
 
         $('manageBatchProgress').classList.remove('hidden');
-        $('manageBatchLabel').textContent = 'กำลังตรวจสอบไฟล์เข้ารหัส...';
-        $('manageBatchFill').style.width = '10%';
+        $('manageBatchLabel').textContent = 'กำลังตรวจสอบรหัสผ่าน...';
+        $('manageBatchFill').style.width = '25%';
 
-        // ยืนยันรหัสผ่านและสแกนไฟล์เข้ารหัสทั้งหมด
         callServer('unlockFolder', state.token, lockRootId, pass)
           .then(function (checkRes) {
             if (!checkRes.ok) {
               throw new Error(checkRes.message || 'รหัสผ่านโฟลเดอร์ไม่ถูกต้อง');
             }
-            return callServer('listFolderFilesByEncryption', state.token, lockRootId, true, getFolderTokensMap());
-          })
-          .then(function (res) {
-            const encFiles = res.files || [];
-            if (encFiles.length === 0) {
+            if (!unlocked.dekKey) {
               return { decrypted: 0, failed: 0 };
             }
-            return decryptAllFilesBatch(
-              encFiles,
-              unlocked.dekKey,
-              $('manageBatchLabel'),
-              $('manageBatchFill')
-            );
+            return callServer('listFolderFilesByEncryption', state.token, lockRootId, true, getFolderTokensMap())
+              .then(function (res) {
+                const encFiles = res.files || [];
+                if (encFiles.length === 0) return { decrypted: 0, failed: 0 };
+                return decryptAllFilesBatch(encFiles, unlocked.dekKey, $('manageBatchLabel'), $('manageBatchFill'));
+              });
           })
           .then(function (summary) {
             if (summary.failed > 0) {
-              throw new Error('ถอดรหัสไม่สำเร็จ ' + summary.failed + ' ไฟล์ จึงยังไม่ปลดล็อกถาวรเพื่อป้องกันข้อมูลสูญหาย');
+              throw new Error('ถอดรหัสไฟล์เก่าไม่สำเร็จ ' + summary.failed + ' ไฟล์ จึงยังไม่ปลดล็อกถาวรเพื่อป้องกันข้อมูลสูญหาย');
             }
             $('manageBatchLabel').textContent = 'กำลังยกเลิกการล็อกโฟลเดอร์...';
+            $('manageBatchFill').style.width = '90%';
             return callServer('removeFolderLock', state.token, lockRootId, pass, getFolderTokensMap());
           })
           .then(function () {
             delete state.unlockedFolders[lockRootId];
             state.vaultBusy = false;
             setModalOpen('folderLockManageModal', false);
-            showToast('ถอดรหัสไฟล์ทั้งหมดและปลดล็อกโฟลเดอร์ถาวรเรียบร้อยแล้ว', 'success');
+            showToast('ยกเลิกการล็อกโฟลเดอร์เรียบร้อยแล้ว', 'success');
             loadFolderTree();
             refreshCurrentView();
           })
