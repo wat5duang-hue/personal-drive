@@ -1,11 +1,25 @@
-/* Service Worker สำหรับอัปโหลดพื้นหลัง (Background Fetch) เท่านั้น
- * ไม่แคชไฟล์หน้าเว็บ และไม่ดัก fetch เพื่อป้องกันโค้ดเก่าค้างแคชเมื่ออัปเดต GitHub Pages
+/* Service Worker สำหรับ:
+ * 1) อัปโหลดพื้นหลัง (Background Fetch)
+ * 2) Virtual Media Stream (/__stream__/...) สำหรับสตรีมและดาวน์โหลดไฟล์ขนาดใหญ่โดยไม่ต้องล็อกอิน Google
+ * ไม่แคชไฟล์หน้าเว็บ และไม่ดัก fetch ของ API อื่นเพื่อป้องกันโค้ดเก่าค้างแคช
  */
 'use strict';
 
 const BG_DB_NAME = 'pdrive_bg_uploads_v1';
 const BG_STORE_NAME = 'jobs';
 const ICON_URL = './icon-192.png';
+
+// เก็บ accessToken สำหรับสตรีมใน RAM ของ Service Worker เท่านั้น (ห้ามบันทึกลง IndexedDB/Cache)
+const streamSessions = new Map();
+
+function pruneExpiredStreams() {
+  const now = Date.now();
+  streamSessions.forEach(function (val, key) {
+    if (!val || now >= val.expiresAt) {
+      streamSessions.delete(key);
+    }
+  });
+}
 
 function openBgDb() {
   return new Promise(function (resolve, reject) {
@@ -78,6 +92,163 @@ self.addEventListener('install', function () {
 self.addEventListener('activate', function (event) {
   event.waitUntil(self.clients.claim());
 });
+
+self.addEventListener('message', function (event) {
+  const data = event && event.data;
+  if (!data || typeof data.type !== 'string') return;
+
+  if (data.type === 'REGISTER_STREAM') {
+    pruneExpiredStreams();
+    if (data.streamKey && data.fileId && data.accessToken) {
+      streamSessions.set(String(data.streamKey), {
+        fileId: String(data.fileId),
+        accessToken: String(data.accessToken),
+        mimeType: String(data.mimeType || 'application/octet-stream'),
+        name: String(data.name || 'file'),
+        size: Number(data.size) || 0,
+        expiresAt: Number(data.expiresAt) || (Date.now() + 50 * 60 * 1000)
+      });
+    }
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ ok: true });
+    }
+    return;
+  }
+
+  if (data.type === 'REMOVE_STREAM') {
+    if (data.streamKey) {
+      streamSessions.delete(String(data.streamKey));
+    }
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ ok: true });
+    }
+    return;
+  }
+
+  if (data.type === 'CLEAR_STREAMS') {
+    streamSessions.clear();
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ ok: true });
+    }
+  }
+});
+
+self.addEventListener('fetch', function (event) {
+  const req = event.request;
+  if (!req || req.method !== 'GET') return;
+
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch (err) {
+    return;
+  }
+
+  const marker = '/__stream__/';
+  const idx = url.pathname.indexOf(marker);
+  if (idx === -1) return; // ไม่ยุ่งกับไฟล์หน้าเว็บหรือ API อื่นเด็ดขาด
+
+  const rest = url.pathname.slice(idx + marker.length);
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx === -1) {
+    event.respondWith(new Response('Invalid stream path', { status: 400 }));
+    return;
+  }
+
+  const streamKey = decodeURIComponent(rest.slice(0, slashIdx));
+  const fileId = decodeURIComponent(rest.slice(slashIdx + 1));
+  const isDownload = url.searchParams.get('download') === '1';
+
+  event.respondWith(handleDriveStreamRequest(req, streamKey, fileId, isDownload));
+});
+
+async function handleDriveStreamRequest(request, streamKey, fileId, isDownload) {
+  pruneExpiredStreams();
+  const session = streamSessions.get(streamKey);
+  if (!session || session.fileId !== fileId || Date.now() >= session.expiresAt) {
+    return new Response('Stream expired', { status: 401 });
+  }
+
+  const headers = new Headers();
+  headers.set('Authorization', 'Bearer ' + session.accessToken);
+  const rangeHeader = request.headers.get('Range') || request.headers.get('range');
+  if (rangeHeader) {
+    headers.set('Range', rangeHeader);
+  }
+
+  const driveUrl = 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) + '?alt=media';
+  let upstream;
+  try {
+    upstream = await fetch(driveUrl, {
+      method: 'GET',
+      mode: 'cors',
+      credentials: 'omit',
+      headers: headers
+    });
+  } catch (err) {
+    return new Response('Upstream stream error', { status: 502 });
+  }
+
+  const outHeaders = new Headers();
+  const upType = upstream.headers.get('Content-Type') || '';
+  outHeaders.set('Content-Type', upType || session.mimeType || 'application/octet-stream');
+  outHeaders.set('Accept-Ranges', 'bytes');
+  outHeaders.set('Cache-Control', 'private, no-store');
+
+  if (upstream.status === 206) {
+    const upRange = upstream.headers.get('Content-Range');
+    if (upRange) {
+      outHeaders.set('Content-Range', upRange);
+      const m = upRange.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+      if (m) {
+        const s = parseInt(m[1], 10);
+        const e = parseInt(m[2], 10);
+        if (!isNaN(s) && !isNaN(e) && e >= s) {
+          outHeaders.set('Content-Length', String(e - s + 1));
+        }
+      }
+    } else if (rangeHeader && session.size > 0) {
+      const rm = rangeHeader.match(/bytes=(\d*)-(\d*)/i);
+      if (rm) {
+        const total = session.size;
+        let start = rm[1] !== '' ? parseInt(rm[1], 10) : 0;
+        let end = rm[2] !== '' ? parseInt(rm[2], 10) : (total - 1);
+        if (rm[1] === '' && rm[2] !== '') {
+          const suffix = parseInt(rm[2], 10);
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        }
+        end = Math.min(end, total - 1);
+        if (start >= 0 && start <= end) {
+          outHeaders.set('Content-Range', 'bytes ' + start + '-' + end + '/' + total);
+          outHeaders.set('Content-Length', String(end - start + 1));
+        }
+      }
+    }
+    const upLen206 = upstream.headers.get('Content-Length');
+    if (upLen206 && !outHeaders.has('Content-Length')) {
+      outHeaders.set('Content-Length', upLen206);
+    }
+  } else if (upstream.status === 200) {
+    const upLen = upstream.headers.get('Content-Length');
+    if (upLen) {
+      outHeaders.set('Content-Length', upLen);
+    } else if (session.size > 0) {
+      outHeaders.set('Content-Length', String(session.size));
+    }
+  }
+
+  if (isDownload) {
+    const safeName = session.name || 'file';
+    outHeaders.set('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(safeName));
+  }
+
+  return new Response(upstream.body, {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: outHeaders
+  });
+}
 
 self.addEventListener('backgroundfetchsuccess', function (event) {
   const bgFetch = event.registration;

@@ -16,6 +16,10 @@
     const BG_DB_NAME = 'pdrive_bg_uploads_v1';
     const BG_STORE_NAME = 'jobs';
     const BG_META_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+    const THUMB_DB_NAME = 'pdrive_thumb_cache_v1';
+    const THUMB_STORE_NAME = 'thumbs';
+    const THUMB_MAX_ITEMS = 600;
+    const THUMB_MAX_EDGE = 360;
     const MAX_UPLOAD_BYTES = MAX_DIRECT_UPLOAD_BYTES;
     const MAX_VAULT_FILE_BYTES = MAX_FALLBACK_UPLOAD_BYTES;
     const PBKDF2_ITERATIONS = 150000;
@@ -52,6 +56,8 @@
       touchStartX: null,
       thumbCache: {},
       thumbLoadSeq: 0,
+      activePreviewStreamKey: '',
+      activeStreamInfo: null,
       confirmCallback: null,
       pendingUploadBatch: null,
       uploadQueue: [],
@@ -462,6 +468,16 @@
     }
 
     function clearPreviewObjectUrl() {
+      if (state.activePreviewStreamKey) {
+        const keyToRemove = state.activePreviewStreamKey;
+        state.activePreviewStreamKey = '';
+        state.activeStreamInfo = null;
+        if (typeof removeStreamInSw === 'function') {
+          removeStreamInSw(keyToRemove);
+        }
+      } else {
+        state.activeStreamInfo = null;
+      }
       const body = $('previewBody');
       if (body) {
         body.querySelectorAll('video, audio').forEach(function (el) {
@@ -665,6 +681,11 @@
     }
 
     function handleUnauthorized() {
+      if (typeof clearAllSwStreams === 'function') {
+        clearAllSwStreams();
+      }
+      state.activePreviewStreamKey = '';
+      state.activeStreamInfo = null;
       state.token = '';
       sessionStorage.removeItem(STORAGE_KEY_TOKEN);
       state.unlockedFolders = {};
@@ -1176,7 +1197,7 @@
       container.appendChild(wrap);
 
       const tbody = $('fileTableBody');
-      const pendingThumbIds = [];
+      const pendingMediaItems = [];
       state.items.forEach(function (item) {
         const icon = getFileIconInfo(item);
         const isSelected = Boolean(state.selectedMap[item.id]);
@@ -1202,7 +1223,7 @@
             '</span>';
         } else {
           if (isMedia && state.thumbCache[item.id] === undefined) {
-            pendingThumbIds.push(item.id);
+            pendingMediaItems.push({ id: item.id, updatedAt: item.updatedAt || '' });
           }
           iconHtml =
             '<span class="file-badge ' + icon.cls + '"' +
@@ -1232,8 +1253,8 @@
         tbody.appendChild(tr);
       });
 
-      if (pendingThumbIds.length > 0 && state.mode !== 'trash') {
-        loadThumbnailsQueue(pendingThumbIds);
+      if (pendingMediaItems.length > 0 && state.mode !== 'trash') {
+        hydrateAndLoadThumbnails(pendingMediaItems);
       }
 
       const selectAll = $('selectAllCheckbox');
@@ -1257,7 +1278,7 @@
     function renderGridView(container) {
       const grid = document.createElement('div');
       grid.className = 'file-grid';
-      const pendingThumbIds = [];
+      const pendingMediaItems = [];
 
       state.items.forEach(function (item) {
         const icon = getFileIconInfo(item);
@@ -1284,7 +1305,7 @@
             '</div>';
         } else {
           if (isMedia && state.thumbCache[item.id] === undefined) {
-            pendingThumbIds.push(item.id);
+            pendingMediaItems.push({ id: item.id, updatedAt: item.updatedAt || '' });
           }
           topHtml =
             '<div class="file-card-top" data-thumb-slot="' + escapeHtml(item.id) + '" data-is-video="' + (isVideo ? '1' : '0') + '">' +
@@ -1307,15 +1328,270 @@
       container.innerHTML = '';
       container.appendChild(grid);
 
-      if (pendingThumbIds.length > 0 && state.mode !== 'trash') {
-        loadThumbnailsQueue(pendingThumbIds);
+      if (pendingMediaItems.length > 0 && state.mode !== 'trash') {
+        hydrateAndLoadThumbnails(pendingMediaItems);
       }
     }
 
-    function loadThumbnailsQueue(fileIds) {
-      if (!fileIds || fileIds.length === 0) return;
+    // ================= Persistent Thumbnail Cache (IndexedDB) =================
+
+    const ThumbCacheStore = {
+      open: function () {
+        return new Promise(function (resolve, reject) {
+          try {
+            if (typeof indexedDB === 'undefined') {
+              reject(new Error('IndexedDB unavailable'));
+              return;
+            }
+            const req = indexedDB.open(THUMB_DB_NAME, 1);
+            req.onupgradeneeded = function (event) {
+              const db = event.target.result;
+              if (!db.objectStoreNames.contains(THUMB_STORE_NAME)) {
+                const store = db.createObjectStore(THUMB_STORE_NAME, { keyPath: 'id' });
+                store.createIndex('lastUsedAt', 'lastUsedAt', { unique: false });
+              }
+            };
+            req.onsuccess = function () { resolve(req.result); };
+            req.onerror = function () { reject(req.error || new Error('Thumb DB open failed')); };
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+      getMany: function (ids) {
+        if (!Array.isArray(ids) || ids.length === 0) return Promise.resolve({});
+        return ThumbCacheStore.open().then(function (db) {
+          return new Promise(function (resolve) {
+            const out = {};
+            let done = 0;
+            let tx;
+            try {
+              tx = db.transaction(THUMB_STORE_NAME, 'readonly');
+            } catch (err) {
+              db.close();
+              resolve(out);
+              return;
+            }
+            const store = tx.objectStore(THUMB_STORE_NAME);
+            ids.forEach(function (id) {
+              const req = store.get(id);
+              req.onsuccess = function () {
+                if (req.result && req.result.dataUrl) {
+                  out[id] = req.result;
+                }
+                done++;
+              };
+              req.onerror = function () { done++; };
+            });
+            tx.oncomplete = function () {
+              db.close();
+              resolve(out);
+            };
+            tx.onerror = function () {
+              db.close();
+              resolve(out);
+            };
+          });
+        }).catch(function () { return {}; });
+      },
+      put: function (record) {
+        if (!record || !record.id || !record.dataUrl) return Promise.resolve(false);
+        return ThumbCacheStore.open().then(function (db) {
+          return new Promise(function (resolve) {
+            try {
+              const tx = db.transaction(THUMB_STORE_NAME, 'readwrite');
+              tx.objectStore(THUMB_STORE_NAME).put(record);
+              tx.oncomplete = function () { db.close(); resolve(true); };
+              tx.onerror = function () { db.close(); resolve(false); };
+            } catch (err) {
+              db.close();
+              resolve(false);
+            }
+          });
+        }).catch(function () { return false; });
+      },
+      count: function () {
+        return ThumbCacheStore.open().then(function (db) {
+          return new Promise(function (resolve) {
+            try {
+              const tx = db.transaction(THUMB_STORE_NAME, 'readonly');
+              const req = tx.objectStore(THUMB_STORE_NAME).count();
+              req.onsuccess = function () { resolve(req.result || 0); };
+              req.onerror = function () { resolve(0); };
+              tx.oncomplete = function () { db.close(); };
+            } catch (err) {
+              db.close();
+              resolve(0);
+            }
+          });
+        }).catch(function () { return 0; });
+      },
+      clear: function () {
+        return ThumbCacheStore.open().then(function (db) {
+          return new Promise(function (resolve) {
+            try {
+              const tx = db.transaction(THUMB_STORE_NAME, 'readwrite');
+              tx.objectStore(THUMB_STORE_NAME).clear();
+              tx.oncomplete = function () { db.close(); resolve(true); };
+              tx.onerror = function () { db.close(); resolve(false); };
+            } catch (err) {
+              db.close();
+              resolve(false);
+            }
+          });
+        }).catch(function () { return false; });
+      },
+      pruneIfNeeded: function (maxItems) {
+        const cap = maxItems || THUMB_MAX_ITEMS;
+        return ThumbCacheStore.open().then(function (db) {
+          return new Promise(function (resolve) {
+            try {
+              const tx = db.transaction(THUMB_STORE_NAME, 'readwrite');
+              const store = tx.objectStore(THUMB_STORE_NAME);
+              const countReq = store.count();
+              countReq.onsuccess = function () {
+                let toDelete = (countReq.result || 0) - cap;
+                if (toDelete <= 0) return;
+                const idx = store.index('lastUsedAt');
+                const cursorReq = idx.openCursor();
+                cursorReq.onsuccess = function (e) {
+                  const cursor = e.target.result;
+                  if (cursor && toDelete > 0) {
+                    cursor.delete();
+                    toDelete--;
+                    cursor.continue();
+                  }
+                };
+              };
+              tx.oncomplete = function () { db.close(); resolve(true); };
+              tx.onerror = function () { db.close(); resolve(false); };
+            } catch (err) {
+              db.close();
+              resolve(false);
+            }
+          });
+        }).catch(function () { return false; });
+      }
+    };
+
+    function compressThumbDataUrl(dataUrl) {
+      if (!dataUrl || dataUrl.length <= 45000) {
+        return Promise.resolve(dataUrl);
+      }
+      return new Promise(function (resolve) {
+        const img = new Image();
+        img.onload = function () {
+          try {
+            const w = img.naturalWidth || img.width;
+            const h = img.naturalHeight || img.height;
+            if (!w || !h) { resolve(dataUrl); return; }
+            const maxEdge = THUMB_MAX_EDGE;
+            const scale = Math.min(1, maxEdge / Math.max(w, h));
+            const tw = Math.max(1, Math.round(w * scale));
+            const th = Math.max(1, Math.round(h * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = tw;
+            canvas.height = th;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) { resolve(dataUrl); return; }
+            ctx.drawImage(img, 0, 0, tw, th);
+            let out = '';
+            try {
+              out = canvas.toDataURL('image/webp', 0.78);
+              if (out.indexOf('data:image/webp') !== 0) {
+                out = '';
+              }
+            } catch (err) {
+              out = '';
+            }
+            if (!out) {
+              out = canvas.toDataURL('image/jpeg', 0.78);
+            }
+            resolve(out && out.length < dataUrl.length ? out : dataUrl);
+          } catch (err) {
+            resolve(dataUrl);
+          }
+        };
+        img.onerror = function () { resolve(dataUrl); };
+        img.src = dataUrl;
+      });
+    }
+
+    function applyThumbToDom(id, dataUrl) {
+      if (!dataUrl) return;
+      const item = state.items.find(function (it) { return it.id === id; });
+      if (!item) return;
+
+      // อัปเดตมุมมองการ์ด (Grid)
+      const slot = document.querySelector('[data-thumb-slot="' + id + '"]');
+      if (slot && slot.classList.contains('file-card-top')) {
+        const chk = slot.querySelector('[data-check-id]');
+        const isChecked = chk ? chk.checked : false;
+        const isVideo = slot.getAttribute('data-is-video') === '1';
+        slot.className = 'file-card-thumb-wrap';
+        slot.innerHTML =
+          '<span class="file-card-thumb-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(id) + '" ' + (isChecked ? 'checked' : '') + ' /></span>' +
+          '<img class="file-card-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
+          (isVideo ? '<span class="file-card-play-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
+        const newChk = slot.querySelector('[data-check-id]');
+        if (newChk) {
+          newChk.addEventListener('click', function (e) { e.stopPropagation(); });
+          newChk.addEventListener('change', function () { toggleSelectItem(item, newChk.checked); });
+        }
+      }
+
+      // อัปเดตมุมมองตาราง (List)
+      const listSlot = document.querySelector('[data-list-thumb-slot="' + id + '"]');
+      if (listSlot && !listSlot.classList.contains('list-thumb-wrap')) {
+        const isListVideo = listSlot.getAttribute('data-is-video') === '1';
+        listSlot.className = 'list-thumb-wrap';
+        listSlot.innerHTML =
+          '<img class="list-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
+          (isListVideo ? '<span class="list-play-badge"><svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
+      }
+    }
+
+    function hydrateAndLoadThumbnails(mediaItems) {
+      if (!Array.isArray(mediaItems) || mediaItems.length === 0) return;
       state.thumbLoadSeq++;
       const seq = state.thumbLoadSeq;
+      const ids = mediaItems.map(function (m) { return m.id; });
+      const updatedMap = {};
+      mediaItems.forEach(function (m) {
+        updatedMap[m.id] = m.updatedAt || '';
+      });
+
+      ThumbCacheStore.getMany(ids).then(function (cachedMap) {
+        if (seq !== state.thumbLoadSeq) return;
+        const missingIds = [];
+        const now = Date.now();
+        mediaItems.forEach(function (m) {
+          const cached = cachedMap[m.id];
+          const isFresh = cached && cached.dataUrl && (!m.updatedAt || cached.updatedAt === m.updatedAt);
+          if (isFresh) {
+            state.thumbCache[m.id] = cached.dataUrl;
+            applyThumbToDom(m.id, cached.dataUrl);
+            // อัปเดต lastUsedAt เบื้องหลังเพื่อ LRU
+            ThumbCacheStore.put({
+              id: m.id,
+              updatedAt: cached.updatedAt || m.updatedAt || '',
+              dataUrl: cached.dataUrl,
+              lastUsedAt: now
+            });
+          } else {
+            missingIds.push(m.id);
+          }
+        });
+
+        if (missingIds.length > 0) {
+          loadThumbnailsQueue(missingIds, seq, updatedMap);
+        }
+      });
+    }
+
+    function loadThumbnailsQueue(fileIds, existingSeq, updatedAtMap) {
+      if (!fileIds || fileIds.length === 0) return;
+      const seq = existingSeq !== undefined ? existingSeq : (++state.thumbLoadSeq);
       const batchSize = 6;
       const batches = [];
       for (let i = 0; i < fileIds.length; i += batchSize) {
@@ -1326,56 +1602,47 @@
         if (state.thumbCache[id] === undefined) state.thumbCache[id] = null;
       });
 
-      function applyThumbToDom(id, dataUrl) {
-        if (!dataUrl) return;
-        const item = state.items.find(function (it) { return it.id === id; });
-        if (!item) return;
+      let cursor = 0;
+      const concurrency = Math.min(2, batches.length);
 
-        // อัปเดตมุมมองการ์ด (Grid)
-        const slot = document.querySelector('[data-thumb-slot="' + id + '"]');
-        if (slot && slot.classList.contains('file-card-top')) {
-          const chk = slot.querySelector('[data-check-id]');
-          const isChecked = chk ? chk.checked : false;
-          const isVideo = slot.getAttribute('data-is-video') === '1';
-          slot.className = 'file-card-thumb-wrap';
-          slot.innerHTML =
-            '<span class="file-card-thumb-check"><input type="checkbox" class="item-checkbox" data-check-id="' + escapeHtml(id) + '" ' + (isChecked ? 'checked' : '') + ' /></span>' +
-            '<img class="file-card-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
-            (isVideo ? '<span class="file-card-play-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
-          const newChk = slot.querySelector('[data-check-id]');
-          if (newChk) {
-            newChk.addEventListener('click', function (e) { e.stopPropagation(); });
-            newChk.addEventListener('change', function () { toggleSelectItem(item, newChk.checked); });
-          }
-        }
-
-        // อัปเดตมุมมองตาราง (List)
-        const listSlot = document.querySelector('[data-list-thumb-slot="' + id + '"]');
-        if (listSlot && !listSlot.classList.contains('list-thumb-wrap')) {
-          const isListVideo = listSlot.getAttribute('data-is-video') === '1';
-          listSlot.className = 'list-thumb-wrap';
-          listSlot.innerHTML =
-            '<img class="list-thumb-img" src="' + dataUrl + '" alt="' + escapeHtml(item.name) + '" loading="lazy" />' +
-            (isListVideo ? '<span class="list-play-badge"><svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>' : '');
-        }
-      }
-
-      function nextBatch(idx) {
-        if (seq !== state.thumbLoadSeq || idx >= batches.length) return;
-        const batch = batches[idx];
-        callServer('getThumbnailsBatch', state.token, batch, getFolderTokensMap())
+      function runWorker() {
+        if (seq !== state.thumbLoadSeq || cursor >= batches.length) return Promise.resolve();
+        const batch = batches[cursor++];
+        return callServer('getThumbnailsBatch', state.token, batch, getFolderTokensMap())
           .then(function (res) {
             if (seq !== state.thumbLoadSeq) return;
             const map = (res && res.thumbnails) || {};
+            const now = Date.now();
+            const savePromises = [];
             batch.forEach(function (id) {
               const dataUrl = map[id] || '';
               if (dataUrl) {
                 state.thumbCache[id] = dataUrl;
                 applyThumbToDom(id, dataUrl);
+                const itemRef = state.items.find(function (it) { return it.id === id; });
+                const itemUpdatedAt = (updatedAtMap && updatedAtMap[id]) || (itemRef && itemRef.updatedAt) || '';
+                savePromises.push(
+                  compressThumbDataUrl(dataUrl).then(function (smallUrl) {
+                    if (smallUrl && smallUrl !== dataUrl && state.thumbCache[id] === dataUrl) {
+                      state.thumbCache[id] = smallUrl;
+                    }
+                    return ThumbCacheStore.put({
+                      id: id,
+                      updatedAt: itemUpdatedAt,
+                      dataUrl: smallUrl || dataUrl,
+                      lastUsedAt: now
+                    });
+                  })
+                );
               } else {
                 state.thumbCache[id] = '';
               }
             });
+            if (savePromises.length > 0) {
+              Promise.all(savePromises).then(function () {
+                ThumbCacheStore.pruneIfNeeded(THUMB_MAX_ITEMS);
+              });
+            }
           })
           .catch(function () {
             if (seq !== state.thumbLoadSeq) return;
@@ -1386,11 +1653,23 @@
             });
           })
           .then(function () {
-            nextBatch(idx + 1);
+            return runWorker();
           });
       }
 
-      nextBatch(0);
+      for (let w = 0; w < concurrency; w++) {
+        runWorker();
+      }
+    }
+
+    function updateThumbCacheSettingsUI() {
+      const infoEl = $('settingsThumbCacheInfo');
+      if (!infoEl) return;
+      ThumbCacheStore.count().then(function (cnt) {
+        infoEl.textContent = cnt > 0
+          ? 'บันทึกรูปตัวอย่างไว้ในเครื่องแล้ว ' + cnt + ' รายการ (สูงสุด ' + THUMB_MAX_ITEMS + ' รายการ)'
+          : 'ยังไม่มีแคชรูปตัวอย่างในเครื่อง';
+      });
     }
 
     function handleOpenItem(item) {
@@ -1889,7 +2168,10 @@
         return;
       }
       navigator.serviceWorker.register('./sw.js', { scope: './' })
-        .then(function () {
+        .then(function (reg) {
+          if (reg && typeof reg.update === 'function') {
+            reg.update().catch(function () {});
+          }
           return navigator.serviceWorker.ready;
         })
         .then(function (reg) {
@@ -1911,6 +2193,144 @@
           }
           refreshStorage();
         }
+      });
+    }
+
+    function ensureSwController() {
+      if (IS_GAS_IFRAME || !('serviceWorker' in navigator) || !window.isSecureContext) {
+        return Promise.resolve(null);
+      }
+      if (navigator.serviceWorker.controller) {
+        return Promise.resolve(navigator.serviceWorker.controller);
+      }
+      return new Promise(function (resolve) {
+        let settled = false;
+        const timer = setTimeout(function () {
+          if (settled) return;
+          settled = true;
+          navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+          resolve(navigator.serviceWorker.controller || null);
+        }, 2000);
+        function onChange() {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+          resolve(navigator.serviceWorker.controller || null);
+        }
+        navigator.serviceWorker.addEventListener('controllerchange', onChange);
+        navigator.serviceWorker.ready.then(function (reg) {
+          if (settled) return;
+          if (navigator.serviceWorker.controller) {
+            settled = true;
+            clearTimeout(timer);
+            navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+            resolve(navigator.serviceWorker.controller);
+          } else if (reg && reg.active) {
+            // รอ controllerchange อีกครู่ก่อน timeout
+          }
+        }).catch(function () {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+            resolve(null);
+          }
+        });
+      });
+    }
+
+    function sendSwMessageWithAck(controller, payload) {
+      if (!controller) return Promise.resolve(false);
+      return new Promise(function (resolve) {
+        let settled = false;
+        const timer = setTimeout(function () {
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+        }, 2000);
+        try {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = function () {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(true);
+            }
+          };
+          controller.postMessage(payload, [ch.port2]);
+        } catch (err) {
+          try {
+            controller.postMessage(payload);
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(true);
+            }
+          } catch (err2) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(false);
+            }
+          }
+        }
+      });
+    }
+
+    function registerStreamInSw(info) {
+      return ensureSwController().then(function (controller) {
+        if (!controller) return false;
+        return sendSwMessageWithAck(controller, {
+          type: 'REGISTER_STREAM',
+          streamKey: info.streamKey,
+          fileId: info.fileId,
+          accessToken: info.accessToken,
+          mimeType: info.mimeType,
+          name: info.name,
+          size: info.size,
+          expiresAt: info.expiresAt
+        });
+      });
+    }
+
+    function removeStreamInSw(streamKey) {
+      if (!streamKey || IS_GAS_IFRAME || !('serviceWorker' in navigator)) return;
+      const ctrl = navigator.serviceWorker.controller;
+      if (!ctrl) return;
+      try {
+        ctrl.postMessage({ type: 'REMOVE_STREAM', streamKey: streamKey });
+      } catch (err) {}
+    }
+
+    function clearAllSwStreams() {
+      if (IS_GAS_IFRAME || !('serviceWorker' in navigator)) return;
+      const ctrl = navigator.serviceWorker.controller;
+      if (!ctrl) return;
+      try {
+        ctrl.postMessage({ type: 'CLEAR_STREAMS' });
+      } catch (err) {}
+    }
+
+    function triggerStreamDownload(streamInfo) {
+      return registerStreamInSw(streamInfo).then(function (ok) {
+        if (!ok) return false;
+        const url =
+          './__stream__/' +
+          encodeURIComponent(streamInfo.streamKey) +
+          '/' +
+          encodeURIComponent(streamInfo.fileId) +
+          '?download=1';
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = streamInfo.name || 'file';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () {
+          if (a.parentNode) a.parentNode.removeChild(a);
+        }, 1500);
+        return true;
       });
     }
 
@@ -3152,16 +3572,23 @@
           }
 
           if (data.tooLarge) {
-            if (!data.isEncrypted && data.previewUrl) {
-              body.classList.add('media-dark');
+            if (!data.isEncrypted && data.streamAccessToken) {
+              openLargeFilePreview(data, realMime, item);
+              return;
+            }
+            if (data.isEncrypted) {
               body.innerHTML =
-                '<iframe class="preview-frame" src="' + escapeHtml(data.previewUrl) + '" allow="autoplay; fullscreen" allowfullscreen title="' + escapeHtml(data.name) + '"></iframe>';
+                '<div class="preview-fallback">' +
+                '<h3>ไฟล์มีขนาดใหญ่เกิน 25 MB</h3>' +
+                '<p style="color: var(--text-muted); margin: 0;">ขนาดไฟล์ ' + escapeHtml(formatBytes(data.size)) + ' กรุณาถอดรหัสไฟล์เก่า (.pvault) หรือเปิดผ่าน Google Drive</p>' +
+                '<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noopener" class="btn btn-primary">เปิดใน Google Drive</a>' +
+                '</div>';
               return;
             }
             body.innerHTML =
               '<div class="preview-fallback">' +
-              '<h3>ไฟล์มีขนาดใหญ่เกิน 25 MB</h3>' +
-              '<p style="color: var(--text-muted); margin: 0;">ขนาดไฟล์ ' + escapeHtml(formatBytes(data.size)) + ' กรุณาเปิดดูตัวอย่างหรือดาวน์โหลดผ่าน Google Drive โดยตรง</p>' +
+              '<h3>ยังไม่ได้เปิดสิทธิ์สตรีมไฟล์ขนาดใหญ่</h3>' +
+              '<p style="color: var(--text-muted); margin: 0;">กรุณากดเรียกใช้ฟังก์ชัน authorizePermissions ในหน้าแก้ไข Apps Script 1 ครั้ง หรือเปิดผ่าน Google Drive</p>' +
               '<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noopener" class="btn btn-primary">เปิดใน Google Drive</a>' +
               '</div>';
             return;
@@ -3281,11 +3708,231 @@
         '</div>';
     }
 
+    function openLargeFilePreview(data, realMime, item) {
+      const body = $('previewBody');
+      const fileId = data.fileId || (item && item.id) || '';
+      const resolvedMime = inferMimeType(realMime, data.name || (item && item.name) || '');
+      const mime = String(resolvedMime || '').toLowerCase();
+      const streamKey = 'st_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9);
+      const streamInfo = {
+        streamKey: streamKey,
+        fileId: fileId,
+        accessToken: data.streamAccessToken,
+        mimeType: resolvedMime,
+        name: data.name || (item && item.name) || 'file',
+        size: Number(data.size) || 0,
+        expiresAt: Date.now() + 50 * 60 * 1000
+      };
+
+      function showLargeDownloadFallback(heading, desc) {
+        body.classList.remove('media-dark');
+        body.innerHTML =
+          '<div class="preview-fallback">' +
+          '<h3>' + escapeHtml(heading) + '</h3>' +
+          '<p style="color: var(--text-muted); margin: 0;">' + escapeHtml(desc) + '</p>' +
+          '<div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center;">' +
+          '<button type="button" id="largeStreamDlBtn" class="btn btn-primary btn-sm">ดาวน์โหลดไฟล์</button>' +
+          (data.url ? '<a href="' + escapeHtml(data.url) + '" target="_blank" rel="noopener" class="btn btn-sm">เปิดใน Google Drive</a>' : '') +
+          '</div></div>';
+        const dlBtn = $('largeStreamDlBtn');
+        if (dlBtn) {
+          dlBtn.addEventListener('click', function () {
+            downloadFile(item);
+          });
+        }
+      }
+
+      registerStreamInSw(streamInfo).then(function (registered) {
+        if (state.previewItem !== item) {
+          if (registered) removeStreamInSw(streamKey);
+          return;
+        }
+
+        if (registered) {
+          state.activePreviewStreamKey = streamKey;
+          state.activeStreamInfo = streamInfo;
+          const streamUrl =
+            './__stream__/' +
+            encodeURIComponent(streamKey) +
+            '/' +
+            encodeURIComponent(fileId);
+
+          if (mime.indexOf('video/') === 0) {
+            body.classList.add('media-dark');
+            body.innerHTML = '';
+            const video = document.createElement('video');
+            video.className = 'preview-video';
+            video.controls = true;
+            video.setAttribute('playsinline', '');
+            video.setAttribute('webkit-playsinline', '');
+            video.preload = 'metadata';
+            let retried = false;
+            video.addEventListener('error', function () {
+              if (!retried && state.previewItem === item) {
+                retried = true;
+                registerStreamInSw(streamInfo).then(function (ok) {
+                  if (ok && state.previewItem === item) {
+                    video.src = streamUrl + '?r=' + Date.now();
+                    video.load();
+                  } else if (state.previewItem === item) {
+                    showLargeDownloadFallback(
+                      'เบราว์เซอร์ไม่รองรับรูปแบบวิดีโอนี้',
+                      'กดดาวน์โหลดเพื่อเปิดเล่นด้วยแอปวิดีโอในเครื่อง (ไม่ต้องลงชื่อเข้าใช้ Google)'
+                    );
+                  }
+                });
+                return;
+              }
+              if (state.previewItem === item) {
+                showLargeDownloadFallback(
+                  'เบราว์เซอร์ไม่รองรับรูปแบบวิดีโอนี้',
+                  'กดดาวน์โหลดเพื่อเปิดเล่นด้วยแอปวิดีโอในเครื่อง (ไม่ต้องลงชื่อเข้าใช้ Google)'
+                );
+              }
+            });
+            video.src = streamUrl;
+            body.appendChild(video);
+            return;
+          }
+
+          if (mime.indexOf('audio/') === 0) {
+            body.innerHTML = '<audio controls playsinline preload="metadata" src="' + streamUrl + '" style="width: 100%; max-width: 480px;"></audio>';
+            return;
+          }
+
+          if (mime.indexOf('image/') === 0) {
+            body.classList.add('media-dark');
+            body.innerHTML = '';
+            const img = document.createElement('img');
+            img.className = 'preview-image';
+            img.alt = streamInfo.name;
+            img.addEventListener('click', function () {
+              state.imgZoom = state.imgZoom > 1 ? 1 : 2;
+              applyPreviewImageTransform();
+            });
+            img.addEventListener('error', function () {
+              $('previewImageTools').classList.add('hidden');
+              if (state.previewItem === item) {
+                showLargeDownloadFallback(
+                  'แสดงตัวอย่างรูปภาพขนาดใหญ่ไม่สำเร็จ',
+                  'กดดาวน์โหลดเพื่อเปิดดูในแอปแกลเลอรีของเครื่อง'
+                );
+              }
+            });
+            img.src = streamUrl;
+            body.appendChild(img);
+            $('previewImageTools').classList.remove('hidden');
+            applyPreviewImageTransform();
+            return;
+          }
+
+          if (mime === 'application/pdf') {
+            body.innerHTML = '<iframe class="preview-frame" src="' + streamUrl + '" title="' + escapeHtml(streamInfo.name) + '"></iframe>';
+            return;
+          }
+
+          showLargeDownloadFallback(
+            'ไฟล์ขนาดใหญ่ (' + formatBytes(streamInfo.size) + ')',
+            'กดดาวน์โหลดตรงลงเครื่องได้ทันทีโดยไม่ต้องลงชื่อเข้าใช้ Google'
+          );
+          return;
+        }
+
+        // กรณีไม่มี SW controller (เช่น เปิดผ่าน GAS iframe หรือยังไม่รีเฟรชหลังอัปเดต)
+        const maxDirectBlob = 100 * 1024 * 1024;
+        if (
+          streamInfo.size <= maxDirectBlob &&
+          (mime.indexOf('image/') === 0 || mime.indexOf('audio/') === 0 || mime === 'application/pdf')
+        ) {
+          fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId) + '?alt=media', {
+            method: 'GET',
+            mode: 'cors',
+            credentials: 'omit',
+            headers: { Authorization: 'Bearer ' + streamInfo.accessToken }
+          })
+            .then(function (res) {
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              return res.blob();
+            })
+            .then(function (blob) {
+              if (state.previewItem !== item) return;
+              renderPreviewFromBlob(blob, streamInfo.name, resolvedMime, streamInfo.size, null, data.url);
+            })
+            .catch(function () {
+              if (state.previewItem !== item) return;
+              showLargeDownloadFallback(
+                'ไม่สามารถแสดงตัวอย่างโดยตรงได้',
+                'กรุณารีเฟรชหน้าเว็บ 1 ครั้งเพื่อให้ตัวสตรีมทำงาน หรือกดดาวน์โหลดไฟล์'
+              );
+            });
+          return;
+        }
+
+        if (data.previewUrl) {
+          body.classList.add('media-dark');
+          body.innerHTML =
+            '<iframe class="preview-frame" src="' + escapeHtml(data.previewUrl) + '" allow="autoplay; fullscreen" allowfullscreen title="' + escapeHtml(streamInfo.name) + '"></iframe>';
+        } else {
+          showLargeDownloadFallback(
+            'ไฟล์ขนาดใหญ่ (' + formatBytes(streamInfo.size) + ')',
+            'กรุณารีเฟรชหน้าเว็บ 1 ครั้งเพื่อให้ตัวสตรีมทำงาน หรือกดดาวน์โหลด'
+          );
+        }
+      });
+    }
+
     function downloadFile(item) {
       if (item.mimeType && item.mimeType.indexOf('application/vnd.google-apps.') === 0) {
         window.open(item.downloadUrl || item.url, '_blank', 'noopener');
         return;
       }
+
+      // ไฟล์ขนาดใหญ่ (> 25 MB) ที่ไม่เข้ารหัส ดาวน์โหลดแบบ streaming ผ่าน SW โดยไม่ต้องล็อกอิน Google
+      if (!item.isEncrypted && item.size > MAX_FALLBACK_UPLOAD_BYTES) {
+        showToast('กำลังเตรียมลิงก์ดาวน์โหลดไฟล์ขนาดใหญ่...');
+        callServer('getFileStreamAccess', state.token, item.id, getFolderTokensMap())
+          .then(function (access) {
+            if (!access || !access.accessToken) {
+              throw new Error('ไม่สามารถออกสิทธิ์ดาวน์โหลดได้');
+            }
+            const dlInfo = {
+              streamKey: 'dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9),
+              fileId: access.fileId || item.id,
+              accessToken: access.accessToken,
+              mimeType: access.mimeType || inferMimeType(item.mimeType, item.name),
+              name: access.name || item.name,
+              size: Number(access.size) || Number(item.size) || 0,
+              expiresAt: Date.now() + 15 * 60 * 1000
+            };
+            return triggerStreamDownload(dlInfo).then(function (started) {
+              if (started) {
+                showToast('เริ่มดาวน์โหลดไฟล์แล้ว', 'success');
+                return;
+              }
+              if (dlInfo.size <= 150 * 1024 * 1024) {
+                return fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(dlInfo.fileId) + '?alt=media', {
+                  method: 'GET',
+                  mode: 'cors',
+                  credentials: 'omit',
+                  headers: { Authorization: 'Bearer ' + dlInfo.accessToken }
+                })
+                  .then(function (res) {
+                    if (!res.ok) throw new Error('ดาวน์โหลดไม่สำเร็จ (HTTP ' + res.status + ')');
+                    return res.blob();
+                  })
+                  .then(function (blob) {
+                    triggerDownloadBlob(blob, dlInfo.name);
+                  });
+              }
+              window.open(access.downloadUrl || access.url || item.url, '_blank', 'noopener');
+            });
+          })
+          .catch(function (err) {
+            showToast(err.message, 'error');
+          });
+        return;
+      }
+
       showToast(item.isEncrypted ? 'กำลังถอดรหัสไฟล์เพื่อดาวน์โหลด...' : 'กำลังเตรียมไฟล์ดาวน์โหลด...');
       callServer('getFilePreviewData', state.token, item.id, getFolderTokensMap())
         .then(function (data) {
@@ -3316,6 +3963,7 @@
       $('settingsRootFolderInput').value = '';
       $('settingsCurrentRootText').textContent = 'โฟลเดอร์ปัจจุบัน: ' + state.rootFolderName + ' (' + state.rootFolderId + ')';
       updateBgUploadSettingsUI();
+      updateThumbCacheSettingsUI();
       setModalOpen('settingsModal', true);
     }
 
@@ -3836,9 +4484,22 @@
           })
           .catch(function () {});
       });
+      $('clearThumbCacheBtn').addEventListener('click', function () {
+        ThumbCacheStore.clear().then(function () {
+          state.thumbCache = {};
+          updateThumbCacheSettingsUI();
+          showToast('ล้างแคชรูปตัวอย่างในเครื่องเรียบร้อยแล้ว', 'success');
+          if (state.mode !== 'trash') {
+            renderItems();
+          }
+        });
+      });
       document.addEventListener('visibilitychange', function () {
         if (!document.hidden && state.uploading) {
           acquireWakeLock();
+        }
+        if (!document.hidden && state.activeStreamInfo && Date.now() < state.activeStreamInfo.expiresAt) {
+          registerStreamInSw(state.activeStreamInfo);
         }
       });
 
