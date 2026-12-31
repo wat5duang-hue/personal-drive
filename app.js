@@ -5,8 +5,10 @@
     const STORAGE_KEY_THEME = 'pdrive_theme';
     const STORAGE_KEY_VIEW = 'pdrive_view_mode';
     const INTERNAL_DRAG_MIME = 'application/x-personal-drive-item';
-    const MAX_DIRECT_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB (ส่งตรงเข้า Google Drive)
+    const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MB ต่อชิ้น (พหุคูณของ 256 KB ตาม Google Drive API v3)
+    const MAX_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024 * 1024; // 5 TB (ตามลิมิตจริงของ Google Drive)
     const MAX_FALLBACK_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB (fallback ผ่าน Apps Script)
+    const CHUNK_MAX_RETRIES = 3;
     const MAX_UPLOAD_BYTES = MAX_DIRECT_UPLOAD_BYTES;
     const MAX_VAULT_FILE_BYTES = MAX_FALLBACK_UPLOAD_BYTES;
     const PBKDF2_ITERATIONS = 150000;
@@ -1047,8 +1049,8 @@
       if (state.items.length === 0) {
         let title = 'โฟลเดอร์นี้ยังไม่มีไฟล์';
         let desc = state.lockContext && state.lockContext.isInsideLocked
-          ? 'อัปโหลดหรือลากไฟล์มาวางที่นี่ได้เลย (เก็บไฟล์ปกติ เปิดรูป/วิดีโอได้ไว สูงสุด 2 GB ต่อไฟล์)'
-          : 'กดปุ่ม "อัปโหลดไฟล์" หรือลากไฟล์และวิดีโอมาวางที่นี่ได้เลย (สูงสุด 2 GB ต่อไฟล์)';
+          ? 'อัปโหลดหรือลากไฟล์มาวางที่นี่ได้เลย (เก็บไฟล์ปกติ เปิดรูป/วิดีโอได้ไว แบ่งส่งอัตโนมัติทีละ 16 MB สำหรับไฟล์ใหญ่)'
+          : 'กดปุ่ม "อัปโหลดไฟล์" หรือลากไฟล์และวิดีโอมาวางที่นี่ได้เลย (แบ่งส่งอัตโนมัติทีละ 16 MB สำหรับไฟล์ใหญ่)';
         if (state.mode === 'trash') {
           title = 'ถังขยะว่างเปล่า';
           desc = 'รายการที่คุณลบจากเว็บแอปนี้จะมาปรากฏที่นี่เพื่อให้กู้คืนได้';
@@ -1698,7 +1700,7 @@
           targetFolderId: targetFolderId,
           status: tooBig ? 'error' : 'pending',
           progress: tooBig ? 100 : 0,
-          message: tooBig ? 'เกิน 2 GB' : 'รอคิว'
+          message: tooBig ? 'ไฟล์ใหญ่เกินขีดจำกัด' : 'รอคิว'
         };
         state.uploadQueue.push(job);
       });
@@ -1773,7 +1775,103 @@
       });
     }
 
+    function parseDriveRangeNextOffset(xhr) {
+      try {
+        const range = xhr.getResponseHeader('Range') || xhr.getResponseHeader('range') || '';
+        const match = String(range).match(/bytes=\d+-(\d+)/i);
+        if (match && match[1]) {
+          return parseInt(match[1], 10) + 1;
+        }
+      } catch (err) {}
+      return null;
+    }
+
+    function queryDriveUploadOffset(uploadUrl, total) {
+      return new Promise(function (resolve) {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', uploadUrl, true);
+        xhr.setRequestHeader('Content-Range', 'bytes */' + total);
+        xhr.onload = function () {
+          if (xhr.status === 200 || xhr.status === 201) {
+            resolve({ done: true, offset: total });
+          } else if (xhr.status === 308) {
+            const next = parseDriveRangeNextOffset(xhr);
+            resolve({ done: false, offset: next });
+          } else {
+            resolve({ done: false, offset: null });
+          }
+        };
+        xhr.onerror = function () {
+          resolve({ done: false, offset: null });
+        };
+        xhr.send();
+      });
+    }
+
+    function sendDriveChunk(uploadUrl, chunk, offset, end, total, mimeType, job, chunkIdx, totalChunks) {
+      return new Promise(function (resolve, reject) {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', uploadUrl, true);
+        xhr.setRequestHeader('Content-Type', mimeType);
+        if (total > UPLOAD_CHUNK_BYTES) {
+          xhr.setRequestHeader('Content-Range', 'bytes ' + offset + '-' + (end - 1) + '/' + total);
+        }
+        xhr.upload.onprogress = function (e) {
+          if (e.lengthComputable && total > 0) {
+            const uploaded = Math.min(total, offset + e.loaded);
+            const pct = Math.min(99, Math.max(2, Math.round((uploaded / total) * 100)));
+            job.progress = pct;
+            job.message =
+              pct + '% • ' + formatBytes(uploaded) + ' / ' + formatBytes(total) +
+              (totalChunks > 1 ? ' (ส่วน ' + chunkIdx + '/' + totalChunks + ')' : '');
+            renderUploadPanel();
+          }
+        };
+        xhr.onload = function () {
+          if (xhr.status === 200 || xhr.status === 201) {
+            resolve({ done: true, nextOffset: total });
+            return;
+          }
+          if (xhr.status === 308) {
+            const serverNext = parseDriveRangeNextOffset(xhr);
+            resolve({ done: false, nextOffset: serverNext !== null ? serverNext : end });
+            return;
+          }
+          if (xhr.status === 403) {
+            const err403 = new Error('ไม่สามารถบันทึกไฟล์ได้ (อาจพื้นที่ Google Drive เต็มหรือไม่มีสิทธิ์)');
+            err403.noRetry = true;
+            reject(err403);
+            return;
+          }
+          if (xhr.status === 404 || xhr.status === 410) {
+            const errExpired = new Error('เซสชันอัปโหลดหมดอายุ กรุณาลองอัปโหลดไฟล์นี้อีกครั้ง');
+            errExpired.noRetry = true;
+            reject(errExpired);
+            return;
+          }
+          if (xhr.status >= 400 && xhr.status < 500) {
+            const err4xx = new Error('อัปโหลดไฟล์ไม่สำเร็จ (HTTP ' + xhr.status + ')');
+            err4xx.noRetry = true;
+            reject(err4xx);
+            return;
+          }
+          reject(new Error('เซิร์ฟเวอร์ขัดข้องชั่วคราว (HTTP ' + xhr.status + ')'));
+        };
+        xhr.onerror = function () {
+          reject(new Error('เครือข่ายขัดข้องระหว่างอัปโหลดไฟล์'));
+        };
+        xhr.send(chunk);
+      });
+    }
+
     function uploadViaResumable(job) {
+      const total = job.file.size;
+      if (total === 0) {
+        const zeroErr = new Error('ไฟล์ว่าง 0 ไบต์ ใช้การอัปโหลดมาตรฐานแทน');
+        zeroErr.isInitError = true;
+        return Promise.reject(zeroErr);
+      }
+
       const resolvedMime = inferMimeType(job.file.type, job.name);
       return callServer(
         'createResumableUploadUrl',
@@ -1781,38 +1879,64 @@
         job.targetFolderId,
         job.name,
         resolvedMime,
-        job.file.size,
+        total,
         window.location.origin,
         getFolderTokensMap()
-      ).then(function (initRes) {
-        if (!initRes || !initRes.uploadUrl) {
-          throw new Error('ไม่ได้รับลิงก์สำหรับอัปโหลดตรงเข้า Google Drive');
-        }
-        return new Promise(function (resolve, reject) {
-          const xhr = new XMLHttpRequest();
-          xhr.open('PUT', initRes.uploadUrl, true);
-          xhr.setRequestHeader('Content-Type', initRes.mimeType || resolvedMime);
-          xhr.upload.onprogress = function (e) {
-            if (e.lengthComputable && e.total > 0) {
-              const pct = Math.min(99, Math.max(5, Math.round((e.loaded / e.total) * 100)));
-              job.progress = pct;
-              job.message = pct + '% • ' + formatBytes(e.loaded) + ' / ' + formatBytes(e.total);
-              renderUploadPanel();
-            }
-          };
-          xhr.onload = function () {
-            if (xhr.status >= 200 && xhr.status < 300) {
-              resolve(true);
-            } else {
-              reject(new Error('อัปโหลดตรงไม่สำเร็จ (HTTP ' + xhr.status + ')'));
-            }
-          };
-          xhr.onerror = function () {
-            reject(new Error('เครือข่ายขัดข้องระหว่างอัปโหลดไฟล์'));
-          };
-          xhr.send(job.file);
+      )
+        .catch(function (err) {
+          err.isInitError = true;
+          throw err;
+        })
+        .then(function (initRes) {
+          if (!initRes || !initRes.uploadUrl) {
+            const noUrlErr = new Error('ไม่ได้รับลิงก์สำหรับอัปโหลดตรงเข้า Google Drive');
+            noUrlErr.isInitError = true;
+            throw noUrlErr;
+          }
+          const uploadUrl = initRes.uploadUrl;
+          const mimeType = initRes.mimeType || resolvedMime;
+          const totalChunks = Math.ceil(total / UPLOAD_CHUNK_BYTES);
+          let offset = 0;
+
+          function uploadNextChunk(attempt) {
+            if (offset >= total) return Promise.resolve(true);
+            const end = Math.min(offset + UPLOAD_CHUNK_BYTES, total);
+            const chunkIdx = Math.floor(offset / UPLOAD_CHUNK_BYTES) + 1;
+            const chunk = total > UPLOAD_CHUNK_BYTES ? job.file.slice(offset, end) : job.file;
+
+            return sendDriveChunk(uploadUrl, chunk, offset, end, total, mimeType, job, chunkIdx, totalChunks)
+              .then(function (res) {
+                if (res.done) return true;
+                offset = res.nextOffset;
+                return uploadNextChunk(0);
+              })
+              .catch(function (err) {
+                if (err.noRetry || attempt >= CHUNK_MAX_RETRIES) {
+                  throw err;
+                }
+                const nextAttempt = attempt + 1;
+                job.message =
+                  'เน็ตสะดุด กำลังลองส่งส่วนที่ ' + chunkIdx + '/' + totalChunks +
+                  ' ใหม่ (ครั้งที่ ' + nextAttempt + '/' + CHUNK_MAX_RETRIES + ')...';
+                renderUploadPanel();
+                return new Promise(function (r) {
+                  setTimeout(r, 2000 * nextAttempt);
+                })
+                  .then(function () {
+                    return queryDriveUploadOffset(uploadUrl, total);
+                  })
+                  .then(function (status) {
+                    if (status.done) return true;
+                    if (status.offset !== null && status.offset >= 0 && status.offset <= total) {
+                      offset = status.offset;
+                    }
+                    return uploadNextChunk(nextAttempt);
+                  });
+              });
+          }
+
+          return uploadNextChunk(0);
         });
-      });
     }
 
     function processUploadQueue() {
@@ -1829,8 +1953,8 @@
 
       state.uploading = true;
       next.status = 'running';
-      next.progress = 5;
-      next.message = 'กำลังเตรียมอัปโหลด...';
+      next.progress = 2;
+      next.message = next.file.size > UPLOAD_CHUNK_BYTES ? 'กำลังเตรียมแบ่งส่งไฟล์...' : 'กำลังเตรียมอัปโหลด...';
       renderUploadPanel();
 
       uploadViaResumable(next)
@@ -1854,7 +1978,10 @@
               );
             });
           }
-          throw new Error('กรุณากดเรียกใช้ authorizePermissions ในหน้าแก้ไข Apps Script 1 ครั้งเพื่ออัปโหลดไฟล์เกิน 25 MB');
+          if (directErr && directErr.isInitError) {
+            throw new Error('กรุณากดเรียกใช้ authorizePermissions ในหน้าแก้ไข Apps Script 1 ครั้งเพื่ออัปโหลดไฟล์เกิน 25 MB');
+          }
+          throw directErr;
         })
         .then(function () {
           next.status = 'done';
