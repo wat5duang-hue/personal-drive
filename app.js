@@ -58,6 +58,7 @@
       thumbLoadSeq: 0,
       activePreviewStreamKey: '',
       activeStreamInfo: null,
+      streamKeepAliveTimer: null,
       confirmCallback: null,
       pendingUploadBatch: null,
       uploadQueue: [],
@@ -468,6 +469,9 @@
     }
 
     function clearPreviewObjectUrl() {
+      if (typeof stopStreamKeepAlive === 'function') {
+        stopStreamKeepAlive();
+      }
       if (state.activePreviewStreamKey) {
         const keyToRemove = state.activePreviewStreamKey;
         state.activePreviewStreamKey = '';
@@ -681,6 +685,9 @@
     }
 
     function handleUnauthorized() {
+      if (typeof stopStreamKeepAlive === 'function') {
+        stopStreamKeepAlive();
+      }
       if (typeof clearAllSwStreams === 'function') {
         clearAllSwStreams();
       }
@@ -2304,6 +2311,39 @@
       } catch (err) {}
     }
 
+    function startStreamKeepAlive(streamInfo) {
+      stopStreamKeepAlive();
+      if (IS_GAS_IFRAME || !streamInfo || !('serviceWorker' in navigator)) return;
+      state.streamKeepAliveTimer = setInterval(function () {
+        const info = state.activeStreamInfo;
+        if (!info || Date.now() >= info.expiresAt) {
+          stopStreamKeepAlive();
+          return;
+        }
+        const ctrl = navigator.serviceWorker.controller;
+        if (!ctrl) return;
+        try {
+          ctrl.postMessage({
+            type: 'PING_STREAM',
+            streamKey: info.streamKey,
+            fileId: info.fileId,
+            accessToken: info.accessToken,
+            mimeType: info.mimeType,
+            name: info.name,
+            size: info.size,
+            expiresAt: info.expiresAt
+          });
+        } catch (err) {}
+      }, 20000);
+    }
+
+    function stopStreamKeepAlive() {
+      if (state.streamKeepAliveTimer) {
+        clearInterval(state.streamKeepAliveTimer);
+        state.streamKeepAliveTimer = null;
+      }
+    }
+
     function clearAllSwStreams() {
       if (IS_GAS_IFRAME || !('serviceWorker' in navigator)) return;
       const ctrl = navigator.serviceWorker.controller;
@@ -3758,29 +3798,68 @@
             encodeURIComponent(fileId);
 
           if (mime.indexOf('video/') === 0) {
+            startStreamKeepAlive(streamInfo);
             body.classList.add('media-dark');
             body.innerHTML = '';
+            const bufferPill = document.createElement('div');
+            bufferPill.className = 'preview-buffer-pill hidden';
+            bufferPill.innerHTML = '<span class="spinner spinner-sm"></span><span>กำลังโหลดข้อมูลวิดีโอ...</span>';
             const video = document.createElement('video');
             video.className = 'preview-video';
             video.controls = true;
             video.setAttribute('playsinline', '');
             video.setAttribute('webkit-playsinline', '');
-            video.preload = 'metadata';
+            video.preload = 'auto';
+
+            function showBufferPill() { bufferPill.classList.remove('hidden'); }
+            function hideBufferPill() { bufferPill.classList.add('hidden'); }
+            video.addEventListener('waiting', showBufferPill);
+            video.addEventListener('stalled', showBufferPill);
+            video.addEventListener('seeking', showBufferPill);
+            video.addEventListener('playing', hideBufferPill);
+            video.addEventListener('canplay', hideBufferPill);
+            video.addEventListener('pause', hideBufferPill);
+            video.addEventListener('ended', hideBufferPill);
+
             let retried = false;
             video.addEventListener('error', function () {
+              hideBufferPill();
               if (!retried && state.previewItem === item) {
                 retried = true;
-                registerStreamInSw(streamInfo).then(function (ok) {
-                  if (ok && state.previewItem === item) {
-                    video.src = streamUrl + '?r=' + Date.now();
-                    video.load();
-                  } else if (state.previewItem === item) {
-                    showLargeDownloadFallback(
-                      'เบราว์เซอร์ไม่รองรับรูปแบบวิดีโอนี้',
-                      'กดดาวน์โหลดเพื่อเปิดเล่นด้วยแอปวิดีโอในเครื่อง (ไม่ต้องลงชื่อเข้าใช้ Google)'
-                    );
-                  }
-                });
+                const resumeTime = Number(video.currentTime) || 0;
+                showBufferPill();
+                callServer('getFileStreamAccess', state.token, fileId, getFolderTokensMap())
+                  .then(function (fresh) {
+                    if (fresh && fresh.accessToken) {
+                      streamInfo.accessToken = fresh.accessToken;
+                      streamInfo.expiresAt = Date.now() + 50 * 60 * 1000;
+                    }
+                  })
+                  .catch(function () {})
+                  .then(function () {
+                    return registerStreamInSw(streamInfo);
+                  })
+                  .then(function (ok) {
+                    if (ok && state.previewItem === item) {
+                      state.activeStreamInfo = streamInfo;
+                      startStreamKeepAlive(streamInfo);
+                      if (resumeTime > 0) {
+                        const onMeta = function () {
+                          video.removeEventListener('loadedmetadata', onMeta);
+                          try { video.currentTime = resumeTime; } catch (e) {}
+                        };
+                        video.addEventListener('loadedmetadata', onMeta);
+                      }
+                      video.src = streamUrl + '?r=' + Date.now();
+                      video.load();
+                    } else if (state.previewItem === item) {
+                      hideBufferPill();
+                      showLargeDownloadFallback(
+                        'เบราว์เซอร์ไม่รองรับรูปแบบวิดีโอนี้',
+                        'กดดาวน์โหลดเพื่อเปิดเล่นด้วยแอปวิดีโอในเครื่อง (ไม่ต้องลงชื่อเข้าใช้ Google)'
+                      );
+                    }
+                  });
                 return;
               }
               if (state.previewItem === item) {
@@ -3792,6 +3871,7 @@
             });
             video.src = streamUrl;
             body.appendChild(video);
+            body.appendChild(bufferPill);
             return;
           }
 
