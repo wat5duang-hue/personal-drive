@@ -53,6 +53,7 @@
       previewIndex: -1,
       imgZoom: 1,
       imgRotate: 0,
+      videoRotate: 0,
       touchStartX: null,
       thumbCache: {},
       thumbLoadSeq: 0,
@@ -494,6 +495,10 @@
         body.innerHTML = '';
         body.classList.remove('media-dark');
       }
+      const imgTools = $('previewImageTools');
+      if (imgTools) imgTools.classList.add('hidden');
+      const vidTools = $('previewVideoTools');
+      if (vidTools) vidTools.classList.add('hidden');
       if (state.previewObjectUrl) {
         try {
           URL.revokeObjectURL(state.previewObjectUrl);
@@ -509,6 +514,38 @@
       if (!img) return;
       img.style.transform = 'scale(' + state.imgZoom + ') rotate(' + state.imgRotate + 'deg)';
       img.classList.toggle('zoomed', state.imgZoom > 1);
+    }
+
+    function applyPreviewVideoTransform() {
+      const body = $('previewBody');
+      const video = body ? body.querySelector('.preview-video') : null;
+      const deg = ((Number(state.videoRotate) || 0) % 360 + 360) % 360;
+      const resetBtn = $('previewVideoResetBtn');
+      if (resetBtn) {
+        resetBtn.textContent = deg + '°';
+      }
+      if (!video) return;
+
+      if (deg === 90 || deg === 270) {
+        const cw = Math.max(120, (body.clientWidth || 320) - 12);
+        const ch = Math.max(120, (body.clientHeight || 320) - 12);
+        const vw = video.videoWidth || video.clientWidth || 16;
+        const vh = video.videoHeight || video.clientHeight || 9;
+        const fitScale = Math.min(ch / vw, cw / vh);
+        const cssW = Math.max(60, Math.round(vw * fitScale));
+        const cssH = Math.max(60, Math.round(vh * fitScale));
+        video.style.maxWidth = 'none';
+        video.style.maxHeight = 'none';
+        video.style.width = cssW + 'px';
+        video.style.height = cssH + 'px';
+        video.style.transform = 'rotate(' + deg + 'deg)';
+      } else {
+        video.style.maxWidth = '';
+        video.style.maxHeight = '';
+        video.style.width = '';
+        video.style.height = '';
+        video.style.transform = deg === 180 ? 'rotate(180deg)' : '';
+      }
     }
 
     function updatePreviewNavUI() {
@@ -3569,8 +3606,10 @@
       state.previewIndex = state.previewFiles.findIndex(function (it) { return it.id === item.id; });
       state.imgZoom = 1;
       state.imgRotate = 0;
+      state.videoRotate = 0;
       clearPreviewObjectUrl();
       $('previewImageTools').classList.add('hidden');
+      $('previewVideoTools').classList.add('hidden');
       updatePreviewNavUI();
 
       $('previewTitle').textContent = item.name;
@@ -3668,6 +3707,7 @@
       const resolvedMime = inferMimeType(mimeType, name);
       const mime = String(resolvedMime || '').toLowerCase();
       $('previewImageTools').classList.add('hidden');
+      $('previewVideoTools').classList.add('hidden');
       body.classList.remove('media-dark');
 
       if (mime.indexOf('image/') === 0) {
@@ -3727,7 +3767,9 @@
         video.setAttribute('webkit-playsinline', '');
         video.preload = 'auto';
         video.src = state.previewObjectUrl;
+        video.addEventListener('loadedmetadata', applyPreviewVideoTransform);
         video.addEventListener('error', function () {
+          $('previewVideoTools').classList.add('hidden');
           body.classList.remove('media-dark');
           const driveBtn = driveUrl && !(state.previewItem && state.previewItem.isEncrypted)
             ? '<a href="' + escapeHtml(driveUrl) + '" target="_blank" rel="noopener" class="btn btn-primary btn-sm">เปิดเล่นใน Google Drive</a>'
@@ -3738,6 +3780,8 @@
             driveBtn + '</div>';
         });
         body.appendChild(video);
+        $('previewVideoTools').classList.remove('hidden');
+        applyPreviewVideoTransform();
         return;
       }
 
@@ -3765,6 +3809,7 @@
       };
 
       function showLargeDownloadFallback(heading, desc) {
+        $('previewVideoTools').classList.add('hidden');
         body.classList.remove('media-dark');
         body.innerHTML =
           '<div class="preview-fallback">' +
@@ -3820,6 +3865,7 @@
             video.addEventListener('canplay', hideBufferPill);
             video.addEventListener('pause', hideBufferPill);
             video.addEventListener('ended', hideBufferPill);
+            video.addEventListener('loadedmetadata', applyPreviewVideoTransform);
 
             let retried = false;
             video.addEventListener('error', function () {
@@ -3872,6 +3918,8 @@
             video.src = streamUrl;
             body.appendChild(video);
             body.appendChild(bufferPill);
+            $('previewVideoTools').classList.remove('hidden');
+            applyPreviewVideoTransform();
             return;
           }
 
@@ -4106,6 +4154,23 @@
         state.imgZoom = 1;
         state.imgRotate = 0;
         applyPreviewImageTransform();
+      });
+      $('previewVideoRotateLeftBtn').addEventListener('click', function () {
+        state.videoRotate = (state.videoRotate + 270) % 360;
+        applyPreviewVideoTransform();
+      });
+      $('previewVideoRotateRightBtn').addEventListener('click', function () {
+        state.videoRotate = (state.videoRotate + 90) % 360;
+        applyPreviewVideoTransform();
+      });
+      $('previewVideoResetBtn').addEventListener('click', function () {
+        state.videoRotate = 0;
+        applyPreviewVideoTransform();
+      });
+      window.addEventListener('resize', function () {
+        if (!$('previewModal').classList.contains('hidden') && state.videoRotate % 180 !== 0) {
+          applyPreviewVideoTransform();
+        }
       });
       $('previewBody').addEventListener('touchstart', function (e) {
         if (e.touches && e.touches.length === 1 && state.imgZoom <= 1) {
